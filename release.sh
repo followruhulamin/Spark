@@ -53,6 +53,29 @@ TAG_NAME="v${CLEAN_VERSION}"
 
 echo -e "\nTarget release version: ${GREEN}${BOLD}${CLEAN_VERSION}${NC} (Git tag: ${BOLD}${TAG_NAME}${NC})\n"
 
+# 1b. Pre-flight check: verify local Minisign keypair matches tauri.conf.json pubkey
+KEY_PATH="$HOME/.tauri/spark.key"
+PUBKEY_PATH="$HOME/.tauri/spark.key.pub"
+if [ ! -f "$KEY_PATH" ] || [ ! -f "$PUBKEY_PATH" ]; then
+  echo -e "${RED}Error: Minisign keypair missing. Expected both $KEY_PATH and $PUBKEY_PATH.${NC}"
+  exit 1
+fi
+
+EXPECTED_PUBKEY=$(tr -d '\r\n' < "$PUBKEY_PATH")
+CONF_PUBKEY=$(node -e "
+  const fs = require('fs');
+  const conf = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+  process.stdout.write((conf.plugins?.updater?.pubkey || '').trim());
+")
+
+if [ "$EXPECTED_PUBKEY" != "$CONF_PUBKEY" ]; then
+  echo -e "${RED}Error: Updater pubkey in src-tauri/tauri.conf.json does not match $PUBKEY_PATH!${NC}"
+  echo -e "${YELLOW}  tauri.conf.json: ${CONF_PUBKEY}${NC}"
+  echo -e "${YELLOW}  spark.key.pub:   ${EXPECTED_PUBKEY}${NC}"
+  exit 1
+fi
+echo -e "${GREEN}✓ Verified updater pubkey matches $PUBKEY_PATH${NC}"
+
 # 2. Check if git tag already exists locally
 TAG_EXISTS=false
 if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
