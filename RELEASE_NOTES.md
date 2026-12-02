@@ -1,26 +1,22 @@
-# ⚡ Spark v0.1.7 — Async Performance, Instant Startup & Enhanced Laravel Detection
+# ⚡ Spark v0.1.8 — In-App Auto-Updater Signing Fix
 
-This release transitions Spark's backend commands to non-blocking async execution, moves system startup checks to a background thread for instant UI launch, and enhances Laravel + frontend stack detection.
+This release fixes the in-app auto-updater signature verification error (`"The signature was created with a different key than the one provided"`) by aligning the embedded updater public key with Spark's release signing key and adding pre-flight validation to the release pipeline.
+
+> **Important Upgrade Note for `v0.1.8`–`v0.1.8` Users:**  
+> Because `v0.1.8`, `v0.1.8`, and `v0.1.8` were built with a mismatched embedded public key, please download and install **`Spark_v0.1.8.zip`** manually one time. Once installed, all future in-app **Update & Restart** upgrades will verify and apply automatically.
 
 ---
 
-## 🛠️ What's Changed in v0.1.7
+## 🛠️ What's Fixed in v0.1.8
 
-### ⚡ Async Backend & Non-Blocking Startup
-- **Async Tauri Commands**: Converted Tauri commands across `commands.rs`, `dependencies.rs`, `mysql_manager.rs`, `php_manager.rs`, `services.rs`, and `ssl.rs` to async using `tokio::task::spawn_blocking` so file and service operations never freeze the UI thread.
-- **Instant Window Launch**: Moved startup Root CA trust, DNS resolver/dnsmasq initialization, PHP-FPM/Nginx startup, vhost syncing, and first-run checks to a background thread in `lib.rs` so the app opens immediately.
-
-### 🔍 Improved Laravel & Stack Detection
-- **Dual Stack Badges**: Added `is_laravel` project detection (checking `artisan` and `composer.json`) and dual framework badges in `SiteRow.tsx` (e.g., `Laravel` alongside `React`, `Vue`, `Svelte`, or `Livewire`).
-- **Linked Site Refresh & Search**: Refreshed framework and Laravel metadata for linked sites outside parked paths, and enabled searching by `laravel` in `SiteList.tsx`.
-
-### 🌐 Local DNS Hardening
-- **Isolated `.test` Resolution**: Added `local=/test/` to `dnsmasq.d/spark.conf` in `dns.rs` so `.test` queries never leak to upstream DNS servers.
+### 🔐 In-App Auto-Updater Signature Alignment
+- **Aligned Updater Public Key**: Updated `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` to match Spark's Minisign signing key (`B65AF4919D00DE5C`).
+- **Pre-Flight Release Guard**: Added an automated check in `release.sh` that verifies `src-tauri/tauri.conf.json` matches `~/.tauri/spark.key.pub` before compiling or publishing any release.
 
 ---
 
 ## 📦 Downloads & Verification
 
-- **Version**: `v0.1.7`
+- **Version**: `v0.1.8`
 - **Platform**: macOS 12.0+ (Apple Silicon `arm64` & Intel `x86_64`)
 - **Bundle**: `Spark.app`
