@@ -29,9 +29,13 @@ impl ServiceManager {
     }
 
     pub fn get_service_health(&self) -> ServiceHealth {
+        self.get_service_health_with_mysql(self.mysql.check_is_running())
+    }
+
+    pub fn get_service_health_with_mysql(&self, mysql_running: bool) -> ServiceHealth {
         let nginx_status = if self.is_nginx_running() { "running" } else { "stopped" };
         let php_status = if self.is_php_fpm_running() { "running" } else { "stopped" };
-        let mysql_status = if self.mysql.check_is_running() { "running" } else { "stopped" };
+        let mysql_status = if mysql_running { "running" } else { "stopped" };
         let dns_status = if DnsResolverManager::is_resolver_configured() { "running" } else { "stopped" };
 
         ServiceHealth {
@@ -43,17 +47,16 @@ impl ServiceManager {
     }
 
     pub fn is_nginx_running(&self) -> bool {
-        let lsof = Command::new("lsof")
-            .args(["-i", ":80", "-sTCP:LISTEN"])
-            .output();
-
-        if let Ok(output) = lsof {
-            if output.status.success() && !output.stdout.is_empty() {
-                return true;
-            }
+        let timeout = std::time::Duration::from_millis(50);
+        let port80 = std::net::SocketAddr::from(([127, 0, 0, 1], 80));
+        let port443 = std::net::SocketAddr::from(([127, 0, 0, 1], 443));
+        if std::net::TcpStream::connect_timeout(&port80, timeout).is_ok()
+            || std::net::TcpStream::connect_timeout(&port443, timeout).is_ok()
+        {
+            return true;
         }
 
-        let pgrep = Command::new("pgrep").args(["-f", "nginx"]).output();
+        let pgrep = Command::new("pgrep").args(["-x", "nginx"]).output();
         if let Ok(output) = pgrep {
             return output.status.success() && !output.stdout.is_empty();
         }
@@ -97,7 +100,7 @@ impl ServiceManager {
     }
 
     pub fn sync_vhosts(&self, sites: &[Site], default_php: Option<&str>) -> Result<(), String> {
-        self.ensure_nginx_spark_include();
+        let mut changed = self.ensure_nginx_spark_include();
 
         // Clean up orphaned .conf files from previously deleted sites
         let active_configs: std::collections::HashSet<String> = sites
@@ -109,23 +112,46 @@ impl ServiceManager {
             for entry in entries.flatten() {
                 if let Ok(name) = entry.file_name().into_string() {
                     if name.ends_with(".conf") && !active_configs.contains(&name) {
-                        let _ = fs::remove_file(entry.path());
+                        if fs::remove_file(entry.path()).is_ok() {
+                            changed = true;
+                        }
                     }
                 }
             }
         }
 
         for site in sites {
-            self.generate_vhost_config(site, default_php)?;
+            let (_, site_changed) = self.generate_vhost_config_if_changed(site, default_php)?;
+            if site_changed {
+                changed = true;
+            }
         }
-        self.reload_nginx();
+
+        if changed || !self.is_nginx_running() {
+            self.reload_nginx();
+        }
         Ok(())
     }
 
     pub fn generate_vhost_config(&self, site: &Site, default_php: Option<&str>) -> Result<PathBuf, String> {
+        let (path, _) = self.generate_vhost_config_if_changed(site, default_php)?;
+        Ok(path)
+    }
+
+    pub fn generate_vhost_config_if_changed(
+        &self,
+        site: &Site,
+        default_php: Option<&str>,
+    ) -> Result<(PathBuf, bool), String> {
         let domain = &site.domain;
         let site_path = Path::new(&site.path);
-        
+        let conf_file = self.nginx_conf_dir.join(format!("{}.conf", domain));
+
+        // Preserve existing vhost if external volume/directory is temporarily missing
+        if !site_path.exists() && conf_file.exists() {
+            return Ok((conf_file, false));
+        }
+
         // Auto-detect root directory: prefer public/ if exists
         let root_dir = if site_path.join("public").exists() {
             site_path.join("public")
@@ -175,6 +201,8 @@ server {{
     ssl_certificate_key "{key_path_str}";
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_ciphers HIGH:!aNULL:!MD5;
+    ssl_session_cache shared:SparkSSL:10m;
+    ssl_session_timeout 10m;
 
     index index.php index.html index.htm;
     charset utf-8;
@@ -244,11 +272,14 @@ server {{
             )
         };
 
-        let conf_file = self.nginx_conf_dir.join(format!("{}.conf", domain));
+        if fs::read_to_string(&conf_file).ok().as_deref() == Some(conf_content.as_str()) {
+            return Ok((conf_file, false));
+        }
+
         fs::write(&conf_file, conf_content)
             .map_err(|e| format!("Failed to write vhost config: {}", e))?;
 
-        Ok(conf_file)
+        Ok((conf_file, true))
     }
 
     pub fn remove_vhost_config(&self, domain: &str) {
@@ -257,12 +288,13 @@ server {{
     }
 
     pub fn ensure_nginx_running(&self) {
-        crate::php_manager::PhpManager::ensure_all_fpm_configured_and_running();
         let include_updated = self.ensure_nginx_spark_include();
         if !self.is_nginx_running() {
             let nginx_bin = Self::nginx_bin();
             let _ = Command::new(nginx_bin).output();
-            let _ = Command::new("brew").args(["services", "start", "nginx"]).output();
+            if !self.is_nginx_running() {
+                let _ = Command::new("brew").args(["services", "start", "nginx"]).output();
+            }
         } else if include_updated {
             self.reload_nginx();
         }
@@ -273,8 +305,14 @@ server {{
             self.ensure_nginx_running();
             return;
         }
-        let _ = Command::new(Self::nginx_bin()).args(["-s", "reload"]).output();
-        let _ = Command::new("killall").args(["-HUP", "nginx-arm64"]).output();
+        let reloaded = Command::new(Self::nginx_bin())
+            .args(["-s", "reload"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !reloaded {
+            let _ = Command::new("killall").args(["-HUP", "nginx-arm64"]).output();
+        }
     }
 
     pub fn start_all(&self) -> Result<String, String> {

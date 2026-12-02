@@ -28,6 +28,8 @@ pub struct Site {
     pub secured: bool,
     pub favorite: bool,
     pub framework: FrameworkType,
+    #[serde(default)]
+    pub is_laravel: bool,
     pub created_at: String,
 }
 

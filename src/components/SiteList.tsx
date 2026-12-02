@@ -43,7 +43,8 @@ export const SiteList: React.FC<SiteListProps> = ({
       site.name.toLowerCase().includes(q) ||
       site.domain.toLowerCase().includes(q) ||
       site.path.toLowerCase().includes(q) ||
-      site.framework.toLowerCase().includes(q)
+      site.framework.toLowerCase().includes(q) ||
+      (site.is_laravel && 'laravel'.includes(q))
     );
   });
 

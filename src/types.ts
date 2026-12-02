@@ -15,6 +15,7 @@ export interface Site {
   secured: boolean;
   favorite: boolean;
   framework: FrameworkType;
+  is_laravel?: boolean;
   created_at: string;
 }
 

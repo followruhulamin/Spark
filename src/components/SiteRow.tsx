@@ -92,7 +92,10 @@ export const SiteRow: React.FC<SiteRowProps> = ({
     };
   }, [isMenuOpen, isPhpModalOpen]);
 
+  const isLaravelSite = Boolean(site.is_laravel || site.framework === 'laravel');
   const frameworkInfo = FRAMEWORK_BADGES[site.framework] || FRAMEWORK_BADGES.laravel;
+  const primaryBadge = isLaravelSite ? FRAMEWORK_BADGES.laravel : frameworkInfo;
+  const showSecondaryFramework = isLaravelSite && site.framework !== 'laravel';
   const protocol = site.secured ? 'https' : 'http';
   const siteUrl = `${protocol}://${site.domain}`;
 
@@ -154,10 +157,14 @@ export const SiteRow: React.FC<SiteRowProps> = ({
       <div className="flex items-center space-x-3.5 min-w-0 flex-1">
         {/* Framework Badge */}
         <div
-          title={`Framework: ${frameworkInfo.label}`}
-          className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${frameworkInfo.bg}`}
+          title={
+            showSecondaryFramework
+              ? `Framework: Laravel + ${frameworkInfo.label}`
+              : `Framework: ${primaryBadge.label}`
+          }
+          className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${primaryBadge.bg}`}
         >
-          <Box className={`w-4 h-4 ${frameworkInfo.color}`} />
+          <Box className={`w-4 h-4 ${primaryBadge.color}`} />
         </div>
 
         {/* Domain & Path */}
@@ -170,12 +177,21 @@ export const SiteRow: React.FC<SiteRowProps> = ({
               {site.domain}
             </span>
 
-            {/* Framework Pill */}
+            {/* Primary Framework Pill (Laravel first when applicable) */}
             <span
-              className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${frameworkInfo.bg} ${frameworkInfo.color}`}
+              className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${primaryBadge.bg} ${primaryBadge.color}`}
             >
-              {frameworkInfo.label}
+              {primaryBadge.label}
             </span>
+
+            {/* Secondary Frontend Stack Pill (React, Vue, Svelte, Livewire) */}
+            {showSecondaryFramework && (
+              <span
+                className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${frameworkInfo.bg} ${frameworkInfo.color}`}
+              >
+                {frameworkInfo.label}
+              </span>
+            )}
 
             {/* HTTPS State Pill */}
             <span

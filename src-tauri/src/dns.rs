@@ -76,7 +76,7 @@ impl DnsResolverManager {
         let _ = fs::create_dir_all(&dnsmasq_conf_dir);
 
         let spark_conf = dnsmasq_conf_dir.join("spark.conf");
-        let expected_spark_conf = "address=/test/127.0.0.1\nlisten-address=127.0.0.1\n";
+        let expected_spark_conf = "local=/test/\naddress=/test/127.0.0.1\nlisten-address=127.0.0.1\n";
         let mut config_changed = false;
 
         let current_spark_conf = fs::read_to_string(&spark_conf).unwrap_or_default();

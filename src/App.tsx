@@ -118,15 +118,19 @@ export function App() {
 
   // Initial load
   useEffect(() => {
-    loadAppState();
-    loadDatabases();
-    loadDependencies().then(() => {
-      invoke<boolean>('is_first_run_needed')
-        .then((needed) => {
-          if (needed) setIsFirstRunModalOpen(true);
-        })
-        .catch(() => {});
+    Promise.all([loadAppState(), loadDependencies()]).then(([appData, deps]) => {
+      if (appData && !appData.settings.initial_setup_completed) {
+        const missingRequired = deps.some((d) => d.is_required && !d.is_installed);
+        if (
+          missingRequired ||
+          !appData.settings.root_ca_installed ||
+          !appData.settings.dns_resolver_configured
+        ) {
+          setIsFirstRunModalOpen(true);
+        }
+      }
     });
+    loadDatabases();
 
     // Fetch dynamic app version from Tauri backend or app metadata
     invoke<string>('get_app_version')
@@ -414,7 +418,7 @@ export function App() {
     return res;
   };
 
-  const loadAppState = async () => {
+  const loadAppState = async (): Promise<FullAppState | null> => {
     try {
       const data = await invoke<FullAppState>('get_app_state');
       setSettings(data.settings);
@@ -425,6 +429,7 @@ export function App() {
       setMysqlStatus(data.mysql_status);
       setServiceHealth(data.service_health);
       setPackageManagers(data.package_managers);
+      return data;
     } catch {
       // Fallback sample for initial preview
       setSites([
@@ -437,6 +442,7 @@ export function App() {
           secured: true,
           favorite: true,
           framework: 'laravel',
+          is_laravel: true,
           created_at: new Date().toISOString(),
         },
         {
@@ -448,9 +454,11 @@ export function App() {
           secured: true,
           favorite: false,
           framework: 'react',
+          is_laravel: true,
           created_at: new Date().toISOString(),
         },
       ]);
+      return null;
     }
   };
 
@@ -750,7 +758,7 @@ export function App() {
           onUninstallPhpVersion={handleUninstallPhpVersion}
           onInstallNodeVersion={handleInstallNodeVersion}
           onUninstallNodeVersion={handleUninstallNodeVersion}
-          onRefreshVersions={loadAppState}
+          onRefreshVersions={async () => { await loadAppState(); }}
           onCheckForUpdates={() => handleCheckForUpdates(true)}
           isCheckingUpdate={isCheckingUpdate}
           updateStatusText={updateStatusText}

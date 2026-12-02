@@ -40,6 +40,12 @@ impl PhpManager {
                     if out.contains(&format!("PHP {}", ver)) {
                         is_installed = true;
                         binary_path = lite_php.to_string_lossy().to_string();
+                        if let Some(line) = out.lines().next() {
+                            let parts: Vec<&str> = line.split_whitespace().collect();
+                            if parts.len() >= 2 {
+                                full_version = parts[1].to_string();
+                            }
+                        }
                     }
                 }
             } else if default_brew_php.exists() {
@@ -48,11 +54,17 @@ impl PhpManager {
                     if out.contains(&format!("PHP {}", ver)) {
                         is_installed = true;
                         binary_path = default_brew_php.to_string_lossy().to_string();
+                        if let Some(line) = out.lines().next() {
+                            let parts: Vec<&str> = line.split_whitespace().collect();
+                            if parts.len() >= 2 {
+                                full_version = parts[1].to_string();
+                            }
+                        }
                     }
                 }
             }
 
-            if is_installed {
+            if is_installed && full_version.ends_with(".x") {
                 if let Ok(output) = Command::new(&binary_path).arg("-v").output() {
                     let out = String::from_utf8_lossy(&output.stdout);
                     if let Some(line) = out.lines().next() {
@@ -341,8 +353,7 @@ impl PhpManager {
             let brew_bin = PathBuf::from(format!("{}/opt/php@{}/bin/php", prefix, ver));
             let default_brew_bin = PathBuf::from(format!("{}/opt/php/bin/php", prefix));
             let is_installed = brew_bin.exists()
-                || (ver == "8.6" && default_brew_bin.exists())
-                || php_etc_dir.exists();
+                || (ver == "8.6" && default_brew_bin.exists());
 
             if !is_installed {
                 continue;
@@ -365,11 +376,15 @@ impl PhpManager {
 
             if www_conf.exists() {
                 if let Ok(content) = fs::read_to_string(&www_conf) {
-                    let needs_update = !content.contains(&socket)
+                    let needs_socket_update = !content.contains(&socket)
                         || content.contains(&legacy_socket)
                         || content.contains("127.0.0.1:9000");
+                    let needs_pm_tuning = content.lines().any(|l| {
+                        let t = l.trim();
+                        t == "pm.max_children = 5"
+                    });
 
-                    if needs_update {
+                    if needs_socket_update {
                         let _ = Command::new("sed")
                             .args(["-i", "", &format!("s|^listen = .*|listen = {}|", socket), &www_conf.to_string_lossy()])
                             .output();
@@ -382,7 +397,24 @@ impl PhpManager {
                         let _ = Command::new("sed")
                             .args(["-i", "", "s|^;*listen.mode = .*|listen.mode = 0660|", &www_conf.to_string_lossy()])
                             .output();
+                    }
 
+                    if needs_pm_tuning {
+                        let _ = Command::new("sed")
+                            .args(["-i", "", "s|^pm.max_children = 5$|pm.max_children = 20|", &www_conf.to_string_lossy()])
+                            .output();
+                        let _ = Command::new("sed")
+                            .args(["-i", "", "s|^pm.start_servers = 2$|pm.start_servers = 4|", &www_conf.to_string_lossy()])
+                            .output();
+                        let _ = Command::new("sed")
+                            .args(["-i", "", "s|^pm.min_spare_servers = 1$|pm.min_spare_servers = 2|", &www_conf.to_string_lossy()])
+                            .output();
+                        let _ = Command::new("sed")
+                            .args(["-i", "", "s|^pm.max_spare_servers = 3$|pm.max_spare_servers = 8|", &www_conf.to_string_lossy()])
+                            .output();
+                    }
+
+                    if needs_socket_update || needs_pm_tuning {
                         let service_name = if ver == "8.6" { "php" } else { &format!("php@{}", ver) };
                         let _ = Command::new("brew").args(["services", "restart", service_name]).output();
                         reloaded_service = true;
@@ -390,10 +422,16 @@ impl PhpManager {
                 }
             }
 
-            // If socket doesn't exist yet but brew binary is present, start the service
+            // If socket doesn't exist yet, start or restart the service if a stale process is bound elsewhere
             if !Path::new(&socket).exists() && !reloaded_service {
                 let service_name = if ver == "8.6" { "php" } else { &format!("php@{}", ver) };
-                let _ = Command::new("brew").args(["services", "start", service_name]).output();
+                let fpm_running_for_ver = Command::new("pgrep")
+                    .args(["-f", &format!("php/{}/php-fpm.conf", ver)])
+                    .output()
+                    .map(|o| o.status.success() && !o.stdout.is_empty())
+                    .unwrap_or(false);
+                let action = if fpm_running_for_ver { "restart" } else { "start" };
+                let _ = Command::new("brew").args(["services", action, service_name]).output();
             }
 
             // Create bi-directional compatibility symlink if one exists but not the other

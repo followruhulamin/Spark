@@ -58,6 +58,18 @@ impl ScaffoldingEngine {
         params: CreateAppParams,
         target_dir_root: PathBuf,
     ) -> Result<Site, String> {
+        tokio::task::spawn_blocking(move || {
+            Self::create_app_sync(app_handle, params, target_dir_root)
+        })
+        .await
+        .map_err(|e| format!("Scaffolding task failed: {}", e))?
+    }
+
+    fn create_app_sync(
+        app_handle: AppHandle,
+        params: CreateAppParams,
+        target_dir_root: PathBuf,
+    ) -> Result<Site, String> {
         let app_name = params.name.trim().to_string();
         if app_name.is_empty() {
             return Err("Application name cannot be empty".to_string());
@@ -233,6 +245,7 @@ echo "<h1>Welcome to " . htmlspecialchars($appName) . "</h1><p>Served natively b
             secured: true,
             favorite: false,
             framework,
+            is_laravel: true,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
 

@@ -39,24 +39,40 @@ pub fn get_app_version() -> String {
 }
 
 #[tauri::command]
-pub fn get_app_state(state: State<'_, AppState>) -> Result<FullAppState, String> {
-    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
-    let sites = state.sites.lock().map_err(|e| e.to_string())?.clone();
-    let php_versions = PhpManager::get_available_versions();
-    let node_versions = NodeManager::get_available_versions();
-    let mysql_status = state.mysql.get_status();
-    let service_health = state.services.get_service_health();
-    let package_managers = NodeManager::get_package_managers_state();
+pub async fn get_app_state(app: AppHandle) -> Result<FullAppState, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+        let sites = state.sites.lock().map_err(|e| e.to_string())?.clone();
 
-    Ok(FullAppState {
-        settings,
-        sites,
-        php_versions,
-        node_versions,
-        mysql_status,
-        service_health,
-        package_managers,
+        let (php_versions, node_versions, mysql_status, package_managers) = std::thread::scope(|s| {
+            let t_php = s.spawn(PhpManager::get_available_versions);
+            let t_node = s.spawn(NodeManager::get_available_versions);
+            let t_mysql = s.spawn(|| state.mysql.get_status());
+            let t_pkg = s.spawn(NodeManager::get_package_managers_state);
+
+            (
+                t_php.join().unwrap(),
+                t_node.join().unwrap(),
+                t_mysql.join().unwrap(),
+                t_pkg.join().unwrap(),
+            )
+        });
+
+        let service_health = state.services.get_service_health_with_mysql(mysql_status.running);
+
+        Ok(FullAppState {
+            settings,
+            sites,
+            php_versions,
+            node_versions,
+            mysql_status,
+            service_health,
+            package_managers,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -69,15 +85,31 @@ pub fn save_settings(new_settings: AppSettings, state: State<'_, AppState>) -> R
 }
 
 #[tauri::command]
-pub fn scan_project_paths(state: State<'_, AppState>) -> Result<Vec<Site>, String> {
-    let settings = state.settings.lock().map_err(|e| e.to_string())?;
-    let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
-    
-    let scanned = state.config.scan_project_paths(&settings.project_paths, &sites, &state.ssl);
-    *sites = scanned.clone();
-    state.config.save(&settings, &sites)?;
-    let _ = state.services.sync_vhosts(&sites, Some(&settings.active_php_version));
-    Ok(scanned)
+pub async fn scan_project_paths(app: AppHandle) -> Result<Vec<Site>, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (settings_snapshot, sites_snapshot) = {
+            let settings = state.settings.lock().map_err(|e| e.to_string())?;
+            let sites = state.sites.lock().map_err(|e| e.to_string())?;
+            (settings.clone(), sites.clone())
+        };
+
+        let scanned = state.config.scan_project_paths(
+            &settings_snapshot.project_paths,
+            &sites_snapshot,
+            &state.ssl,
+        );
+
+        {
+            let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+            *sites = scanned.clone();
+        }
+        state.config.save(&settings_snapshot, &scanned)?;
+        let _ = state.services.sync_vhosts(&scanned, Some(&settings_snapshot.active_php_version));
+        Ok(scanned)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -105,125 +137,159 @@ pub async fn create_site(
         None => default_root,
     };
 
-    let new_site = ScaffoldingEngine::create_app(app_handle, params, target_root).await?;
+    let new_site = ScaffoldingEngine::create_app(app_handle.clone(), params, target_root).await?;
 
-    {
-        let settings = state.settings.lock().map_err(|e| e.to_string())?;
-        let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
-        sites.retain(|s| s.path != new_site.path);
-        sites.insert(0, new_site.clone());
-        state.config.save(&settings, &sites)?;
-        let _ = state.services.generate_vhost_config(&new_site, Some(&settings.active_php_version));
+    let site_for_vhost = new_site.clone();
+    let app_for_vhost = app_handle.clone();
+    tokio::task::spawn_blocking(move || {
+        let state = app_for_vhost.state::<AppState>();
+        let active_php = {
+            let settings = state.settings.lock().map_err(|e| e.to_string())?;
+            let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+            sites.retain(|s| s.path != site_for_vhost.path);
+            sites.insert(0, site_for_vhost.clone());
+            state.config.save(&settings, &sites)?;
+            settings.active_php_version.clone()
+        };
+        state.services.ensure_nginx_spark_include();
+        let _ = state.services.generate_vhost_config(&site_for_vhost, Some(&active_php));
         state.services.reload_nginx();
-    }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     Ok(new_site)
 }
 
 #[tauri::command]
-pub fn link_site(path: String, custom_domain: Option<String>, state: State<'_, AppState>) -> Result<Site, String> {
-    let p = PathBuf::from(&path);
-    if !p.exists() {
-        return Err("Directory does not exist".to_string());
-    }
+pub async fn link_site(path: String, custom_domain: Option<String>, app: AppHandle) -> Result<Site, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let p = PathBuf::from(&path);
+        if !p.exists() {
+            return Err("Directory does not exist".to_string());
+        }
 
-    let folder_name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-    let raw_domain = custom_domain
-        .filter(|d| !d.trim().is_empty())
-        .unwrap_or_else(|| {
-            let clean = folder_name.trim().to_lowercase().replace(' ', "-");
-            if clean.ends_with(".test") {
-                clean
+        let folder_name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let raw_domain = custom_domain
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| {
+                let clean = folder_name.trim().to_lowercase().replace(' ', "-");
+                if clean.ends_with(".test") {
+                    clean
+                } else {
+                    format!("{}.test", clean)
+                }
+            });
+
+        let domain = if !raw_domain.ends_with(".test") {
+            format!("{}.test", raw_domain.trim())
+        } else {
+            raw_domain.trim().to_string()
+        };
+
+        let is_secured = state.ssl.is_site_secured(&domain);
+        let framework = ConfigStore::detect_framework(&p);
+        let is_laravel = ConfigStore::is_laravel_project(&p);
+
+        let new_site = Site {
+            id: format!("site_{}", folder_name.to_lowercase().replace(' ', "-")),
+            name: folder_name,
+            domain,
+            path: path.clone(),
+            php_version: "default".to_string(),
+            secured: is_secured,
+            favorite: false,
+            framework,
+            is_laravel,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        let active_php = {
+            let settings = state.settings.lock().map_err(|e| e.to_string())?;
+            let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+            sites.retain(|s| s.path != path);
+            sites.insert(0, new_site.clone());
+            state.config.save(&settings, &sites)?;
+            settings.active_php_version.clone()
+        };
+
+        state.services.ensure_nginx_spark_include();
+        let _ = state.services.generate_vhost_config(&new_site, Some(&active_php));
+        state.services.reload_nginx();
+
+        Ok(new_site)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn unlink_site(id: String, app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let removed_site = {
+            let settings = state.settings.lock().map_err(|e| e.to_string())?;
+            let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+
+            if let Some(site) = sites.iter().find(|s| s.id == id).cloned() {
+                sites.retain(|s| s.id != id);
+                state.config.save(&settings, &sites)?;
+                site
             } else {
-                format!("{}.test", clean)
+                return Err("Site not found".to_string());
             }
-        });
+        };
 
-    let domain = if !raw_domain.ends_with(".test") {
-        format!("{}.test", raw_domain.trim())
-    } else {
-        raw_domain.trim().to_string()
-    };
-
-    let is_secured = state.ssl.is_site_secured(&domain);
-    let framework = ConfigStore::detect_framework(&p);
-
-    let new_site = Site {
-        id: format!("site_{}", folder_name.to_lowercase().replace(' ', "-")),
-        name: folder_name,
-        domain,
-        path: path.clone(),
-        php_version: "default".to_string(),
-        secured: is_secured,
-        favorite: false,
-        framework,
-        created_at: chrono::Utc::now().to_rfc3339(),
-    };
-
-    {
-        let settings = state.settings.lock().map_err(|e| e.to_string())?;
-        let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
-        sites.retain(|s| s.path != path);
-        sites.insert(0, new_site.clone());
-        state.config.save(&settings, &sites)?;
-        let _ = state.services.generate_vhost_config(&new_site, Some(&settings.active_php_version));
+        state.ssl.remove_site_certificate(&removed_site.domain);
+        state.services.remove_vhost_config(&removed_site.domain);
         state.services.reload_nginx();
-    }
-
-    Ok(new_site)
+        Ok(format!("Unlinked site '{}'", removed_site.name))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn unlink_site(id: String, state: State<'_, AppState>) -> Result<String, String> {
-    let settings = state.settings.lock().map_err(|e| e.to_string())?;
-    let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
-    
-    if let Some(site) = sites.iter().find(|s| s.id == id).cloned() {
-        state.ssl.remove_site_certificate(&site.domain);
-        state.services.remove_vhost_config(&site.domain);
-        sites.retain(|s| s.id != id);
-        state.config.save(&settings, &sites)?;
-        state.services.reload_nginx();
-        Ok(format!("Unlinked site '{}'", site.name))
-    } else {
-        Err("Site not found".to_string())
-    }
-}
+pub async fn delete_site(id: String, app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let site = {
+            let settings = state.settings.lock().map_err(|e| e.to_string())?;
+            let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
 
-#[tauri::command]
-pub fn delete_site(id: String, state: State<'_, AppState>) -> Result<String, String> {
-    let settings = state.settings.lock().map_err(|e| e.to_string())?;
-    let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+            let site = sites.iter().find(|s| s.id == id).cloned()
+                .ok_or_else(|| "Site not found".to_string())?;
 
-    if let Some(site) = sites.iter().find(|s| s.id == id).cloned() {
-        let p = PathBuf::from(&site.path);
-
-        // Strict safety checks before deleting any folder from disk
-        let canonical_target = p.canonicalize().unwrap_or_else(|_| p.clone());
-        if let Some(home) = dirs::home_dir() {
-            let canonical_home = home.canonicalize().unwrap_or(home);
-            if canonical_target == canonical_home {
-                return Err(format!("Cannot delete user home directory: {}", site.path));
+            let p = PathBuf::from(&site.path);
+            let canonical_target = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if let Some(home) = dirs::home_dir() {
+                let canonical_home = home.canonicalize().unwrap_or(home);
+                if canonical_target == canonical_home {
+                    return Err(format!("Cannot delete user home directory: {}", site.path));
+                }
             }
-        }
 
-        if canonical_target.parent().is_none() || canonical_target == PathBuf::from("/") {
-            return Err(format!("Cannot delete root filesystem directory: {}", site.path));
-        }
+            if canonical_target.parent().is_none() || canonical_target == PathBuf::from("/") {
+                return Err(format!("Cannot delete root filesystem directory: {}", site.path));
+            }
+
+            // Remove from tracked sites and persist configuration
+            sites.retain(|s| s.id != id);
+            state.config.save(&settings, &sites)?;
+            site
+        };
 
         // Clean up certificates and virtual host configuration
         state.ssl.remove_site_certificate(&site.domain);
         state.services.remove_vhost_config(&site.domain);
-
-        // Remove from tracked sites and persist configuration
-        sites.retain(|s| s.id != id);
-        state.config.save(&settings, &sites)?;
         state.services.reload_nginx();
 
         // Completely delete the folder from disk
+        let p = PathBuf::from(&site.path);
         if p.exists() {
             if let Err(e) = std::fs::remove_dir_all(&p) {
-                // If remove_dir_all fails (e.g. read-only packfiles in .git), fall back to rm -rf
                 let rm_res = Command::new("rm").args(["-rf", &site.path]).output();
                 match rm_res {
                     Ok(out) if out.status.success() => {},
@@ -233,104 +299,107 @@ pub fn delete_site(id: String, state: State<'_, AppState>) -> Result<String, Str
         }
 
         Ok(format!("Deleted site '{}' and removed folder '{}'", site.name, site.path))
-    } else {
-        Err("Site not found".to_string())
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn move_site(id: String, new_destination: String, state: State<'_, AppState>) -> Result<Site, String> {
-    let settings = state.settings.lock().map_err(|e| e.to_string())?;
-    let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+pub async fn move_site(id: String, new_destination: String, app: AppHandle) -> Result<Site, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (site, active_php) = {
+            let settings = state.settings.lock().map_err(|e| e.to_string())?;
+            let sites = state.sites.lock().map_err(|e| e.to_string())?;
+            let site = sites.iter().find(|s| s.id == id).cloned()
+                .ok_or_else(|| "Site not found".to_string())?;
+            (site, settings.active_php_version.clone())
+        };
 
-    let site = sites.iter().find(|s| s.id == id).cloned()
-        .ok_or_else(|| "Site not found".to_string())?;
+        let old_path = PathBuf::from(&site.path);
+        if !old_path.exists() {
+            return Err(format!("Current site directory does not exist: {}", site.path));
+        }
 
-    let old_path = PathBuf::from(&site.path);
-    if !old_path.exists() {
-        return Err(format!("Current site directory does not exist: {}", site.path));
-    }
+        let folder_name = old_path.file_name()
+            .ok_or_else(|| "Invalid source folder name".to_string())?;
 
-    let folder_name = old_path.file_name()
-        .ok_or_else(|| "Invalid source folder name".to_string())?;
+        let target_input = PathBuf::from(&new_destination);
 
-    let target_input = PathBuf::from(&new_destination);
-
-    // Determine target directory:
-    // If target exists and is a directory:
-    //   - If target folder name matches source folder name, assume full target path was chosen
-    //   - Otherwise, append folder_name to the chosen parent folder
-    let target_path = if target_input.exists() && target_input.is_dir() {
-        if target_input.file_name() == Some(folder_name) {
-            target_input
+        let target_path = if target_input.exists() && target_input.is_dir() {
+            if target_input.file_name() == Some(folder_name) {
+                target_input
+            } else {
+                target_input.join(folder_name)
+            }
         } else {
-            target_input.join(folder_name)
+            target_input
+        };
+
+        if target_path == old_path {
+            return Err("Destination is identical to the current site path".to_string());
         }
-    } else {
-        target_input
-    };
 
-    if target_path == old_path {
-        return Err("Destination is identical to the current site path".to_string());
-    }
-
-    if target_path.exists() {
-        return Err(format!("Destination folder already exists: {}", target_path.display()));
-    }
-
-    if target_path.starts_with(&old_path) {
-        return Err("Cannot move a folder into a subdirectory of itself".to_string());
-    }
-
-    if let Some(home) = dirs::home_dir() {
-        if old_path.canonicalize().unwrap_or_else(|_| old_path.clone()) == home.canonicalize().unwrap_or(home) {
-            return Err("Cannot move the user home directory".to_string());
+        if target_path.exists() {
+            return Err(format!("Destination folder already exists: {}", target_path.display()));
         }
-    }
 
-    // Ensure parent directory of target exists
-    if let Some(parent) = target_path.parent() {
-        if !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create parent destination directory: {}", e))?;
+        if target_path.starts_with(&old_path) {
+            return Err("Cannot move a folder into a subdirectory of itself".to_string());
         }
-    }
 
-    // Perform move: try std::fs::rename first; fallback to ditto for cross-volume moves
-    if let Err(rename_err) = std::fs::rename(&old_path, &target_path) {
-        let ditto_res = Command::new("ditto")
-            .args([old_path.as_os_str(), target_path.as_os_str()])
-            .output();
-
-        match ditto_res {
-            Ok(out) if out.status.success() => {
-                let _ = std::fs::remove_dir_all(&old_path)
-                    .or_else(|_| Command::new("rm").args(["-rf", &old_path.to_string_lossy()]).output().map(|_| ()));
-            }
-            Ok(out) => {
-                let err_msg = String::from_utf8_lossy(&out.stderr);
-                return Err(format!("Failed to move site directory: {}", if err_msg.is_empty() { rename_err.to_string() } else { err_msg.to_string() }));
-            }
-            Err(e) => {
-                return Err(format!("Failed to copy site to new destination: {}", e));
+        if let Some(home) = dirs::home_dir() {
+            if old_path.canonicalize().unwrap_or_else(|_| old_path.clone()) == home.canonicalize().unwrap_or(home) {
+                return Err("Cannot move the user home directory".to_string());
             }
         }
-    }
 
-    let mut site_updated = site.clone();
-    site_updated.path = target_path.to_string_lossy().to_string();
+        if let Some(parent) = target_path.parent() {
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create parent destination directory: {}", e))?;
+            }
+        }
 
-    // Re-generate virtual host configuration pointing to the new root directory and reload Nginx
-    let _ = state.services.generate_vhost_config(&site_updated, Some(&settings.active_php_version));
-    state.services.reload_nginx();
+        if let Err(rename_err) = std::fs::rename(&old_path, &target_path) {
+            let ditto_res = Command::new("ditto")
+                .args([old_path.as_os_str(), target_path.as_os_str()])
+                .output();
 
-    // Update sites state and persist configuration
-    if let Some(s) = sites.iter_mut().find(|s| s.id == id) {
-        *s = site_updated.clone();
-    }
-    state.config.save(&settings, &sites)?;
+            match ditto_res {
+                Ok(out) if out.status.success() => {
+                    let _ = std::fs::remove_dir_all(&old_path)
+                        .or_else(|_| Command::new("rm").args(["-rf", &old_path.to_string_lossy()]).output().map(|_| ()));
+                }
+                Ok(out) => {
+                    let err_msg = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!("Failed to move site directory: {}", if err_msg.is_empty() { rename_err.to_string() } else { err_msg.to_string() }));
+                }
+                Err(e) => {
+                    return Err(format!("Failed to copy site to new destination: {}", e));
+                }
+            }
+        }
 
-    Ok(site_updated)
+        let mut site_updated = site.clone();
+        site_updated.path = target_path.to_string_lossy().to_string();
+
+        {
+            let settings = state.settings.lock().map_err(|e| e.to_string())?;
+            let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+            if let Some(s) = sites.iter_mut().find(|s| s.id == id) {
+                *s = site_updated.clone();
+            }
+            state.config.save(&settings, &sites)?;
+        }
+
+        let _ = state.services.generate_vhost_config(&site_updated, Some(&active_php));
+        state.services.reload_nginx();
+
+        Ok(site_updated)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -349,49 +418,68 @@ pub fn toggle_favorite(id: String, state: State<'_, AppState>) -> Result<bool, S
 }
 
 #[tauri::command]
-pub fn toggle_https(id: String, state: State<'_, AppState>) -> Result<bool, String> {
-    let settings = state.settings.lock().map_err(|e| e.to_string())?;
-    let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+pub async fn toggle_https(id: String, app: AppHandle) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (mut site_clone, active_php) = {
+            let settings = state.settings.lock().map_err(|e| e.to_string())?;
+            let sites = state.sites.lock().map_err(|e| e.to_string())?;
+            let site = sites.iter().find(|s| s.id == id).cloned()
+                .ok_or_else(|| "Site not found".to_string())?;
+            (site, settings.active_php_version.clone())
+        };
 
-    if let Some(site) = sites.iter_mut().find(|s| s.id == id) {
-        if !site.secured {
-            state.ssl.generate_site_certificate(&site.domain)?;
-            site.secured = true;
+        if !site_clone.secured {
+            state.ssl.generate_site_certificate(&site_clone.domain)?;
+            site_clone.secured = true;
         } else {
-            state.ssl.remove_site_certificate(&site.domain);
-            site.secured = false;
+            state.ssl.remove_site_certificate(&site_clone.domain);
+            site_clone.secured = false;
         }
 
-        let is_secured = site.secured;
-        let site_clone = site.clone();
-        state.config.save(&settings, &sites)?;
-        let _ = state.services.generate_vhost_config(&site_clone, Some(&settings.active_php_version));
+        let is_secured = site_clone.secured;
+        {
+            let settings = state.settings.lock().map_err(|e| e.to_string())?;
+            let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+            if let Some(s) = sites.iter_mut().find(|s| s.id == id) {
+                s.secured = is_secured;
+            }
+            state.config.save(&settings, &sites)?;
+        }
+
+        let _ = state.services.generate_vhost_config(&site_clone, Some(&active_php));
         state.services.reload_nginx();
         Ok(is_secured)
-    } else {
-        Err("Site not found".to_string())
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn set_site_php_version(id: String, version: String, state: State<'_, AppState>) -> Result<String, String> {
-    let settings = state.settings.lock().map_err(|e| e.to_string())?;
-    let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+pub async fn set_site_php_version(id: String, version: String, app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (site_clone, active_php) = {
+            let settings = state.settings.lock().map_err(|e| e.to_string())?;
+            let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+            let site = sites.iter_mut().find(|s| s.id == id)
+                .ok_or_else(|| "Site not found".to_string())?;
+            site.php_version = version.clone();
+            let site_clone = site.clone();
+            state.config.save(&settings, &sites)?;
+            (site_clone, settings.active_php_version.clone())
+        };
 
-    if let Some(site) = sites.iter_mut().find(|s| s.id == id) {
-        site.php_version = version.clone();
-        let site_clone = site.clone();
-        state.config.save(&settings, &sites)?;
-        let _ = state.services.generate_vhost_config(&site_clone, Some(&settings.active_php_version));
+        let _ = state.services.generate_vhost_config(&site_clone, Some(&active_php));
         state.services.reload_nginx();
         Ok(version)
-    } else {
-        Err("Site not found".to_string())
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn open_in_browser(url: String) -> Result<(), String> {
+pub async fn open_in_browser(url: String) -> Result<(), String> {
     Command::new("open")
         .arg(&url)
         .spawn()
@@ -400,84 +488,101 @@ pub fn open_in_browser(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn open_in_ide(path: String, ide: Option<String>, state: State<'_, AppState>) -> Result<String, String> {
-    let target_ide = match ide {
-        Some(i) => i.to_lowercase(),
-        None => {
-            let settings = state.settings.lock().map_err(|e| e.to_string())?;
-            match settings.default_ide {
-                SupportedIde::Antigravity => "antigravity".to_string(),
-                SupportedIde::Vscode => "code".to_string(),
-                SupportedIde::Cursor => "cursor".to_string(),
-                SupportedIde::Zed => "zed".to_string(),
+pub async fn open_in_ide(path: String, ide: Option<String>, app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target_ide = match ide {
+            Some(i) => i.to_lowercase(),
+            None => {
+                let settings = state.settings.lock().map_err(|e| e.to_string())?;
+                match settings.default_ide {
+                    SupportedIde::Antigravity => "antigravity".to_string(),
+                    SupportedIde::Vscode => "code".to_string(),
+                    SupportedIde::Cursor => "cursor".to_string(),
+                    SupportedIde::Zed => "zed".to_string(),
+                }
+            }
+        };
+
+        if target_ide == "antigravity" || target_ide == "agy" {
+            if let Ok(s) = Command::new("open").args(["-a", "Antigravity IDE", &path]).status() {
+                if s.success() {
+                    return Ok("Opened in Antigravity IDE".to_string());
+                }
+            }
+            if let Ok(s) = Command::new("open").args(["-a", "Antigravity", &path]).status() {
+                if s.success() {
+                    return Ok("Opened in Antigravity".to_string());
+                }
             }
         }
-    };
 
-    if target_ide == "antigravity" || target_ide == "agy" {
-        if let Ok(s) = Command::new("open").args(["-a", "Antigravity IDE", &path]).status() {
-            if s.success() {
-                return Ok("Opened in Antigravity IDE".to_string());
+        let app_name = match target_ide.as_str() {
+            "antigravity" | "agy" => "Antigravity IDE",
+            "vscode" | "code" => "Visual Studio Code",
+            "cursor" => "Cursor",
+            "zed" => "Zed",
+            _ => "Antigravity IDE",
+        };
+
+        let status = Command::new("open")
+            .args(["-a", app_name, &path])
+            .status();
+
+        match status {
+            Ok(s) if s.success() => Ok(format!("Opened in {}", app_name)),
+            _ => {
+                let _ = Command::new("open").arg(&path).status();
+                Ok("Opened folder".to_string())
             }
         }
-        if let Ok(s) = Command::new("open").args(["-a", "Antigravity", &path]).status() {
-            if s.success() {
-                return Ok("Opened in Antigravity".to_string());
-            }
-        }
-    }
-
-    let app_name = match target_ide.as_str() {
-        "antigravity" | "agy" => "Antigravity IDE",
-        "vscode" | "code" => "Visual Studio Code",
-        "cursor" => "Cursor",
-        "zed" => "Zed",
-        _ => "Antigravity IDE",
-    };
-
-    let status = Command::new("open")
-        .args(["-a", app_name, &path])
-        .status();
-
-    match status {
-        Ok(s) if s.success() => Ok(format!("Opened in {}", app_name)),
-        _ => {
-            // Fallback to opening folder in Finder
-            let _ = Command::new("open").arg(&path).status();
-            Ok("Opened folder".to_string())
-        }
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn open_in_terminal(path: String) -> Result<(), String> {
-    // Try Ghostty, iTerm, or default Terminal
-    let apps = ["Ghostty", "iTerm", "Terminal"];
-    for app in apps {
-        if let Ok(st) = Command::new("open").args(["-a", app, &path]).status() {
-            if st.success() {
-                return Ok(());
+pub async fn open_in_terminal(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let apps = ["Ghostty", "iTerm", "Terminal"];
+        for app in apps {
+            if let Ok(st) = Command::new("open").args(["-a", app, &path]).status() {
+                if st.success() {
+                    return Ok(());
+                }
             }
         }
-    }
-    let _ = Command::new("open").args(["-a", "Terminal", &path]).status();
-    Ok(())
+        let _ = Command::new("open").args(["-a", "Terminal", &path]).status();
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn get_php_versions() -> Vec<PhpVersionInfo> {
-    PhpManager::get_available_versions()
+pub async fn get_php_versions() -> Result<Vec<PhpVersionInfo>, String> {
+    tokio::task::spawn_blocking(PhpManager::get_available_versions)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn set_active_php_version(version: String, state: State<'_, AppState>) -> Result<String, String> {
-    let result = PhpManager::set_active_version(&version)?;
-    let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
-    settings.active_php_version = version.clone();
-    let sites = state.sites.lock().map_err(|e| e.to_string())?;
-    state.config.save(&settings, &sites)?;
-    let _ = state.services.sync_vhosts(&sites, Some(&version));
-    Ok(result)
+pub async fn set_active_php_version(version: String, app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let result = PhpManager::set_active_version(&version)?;
+        let sites_snapshot = {
+            let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
+            settings.active_php_version = version.clone();
+            let sites = state.sites.lock().map_err(|e| e.to_string())?;
+            state.config.save(&settings, &sites)?;
+            sites.clone()
+        };
+        let _ = state.services.sync_vhosts(&sites_snapshot, Some(&version));
+        Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -526,18 +631,27 @@ pub async fn uninstall_php_version(version: String, state: State<'_, AppState>) 
 }
 
 #[tauri::command]
-pub fn get_node_versions() -> Vec<NodeVersionInfo> {
-    NodeManager::get_available_versions()
+pub async fn get_node_versions() -> Result<Vec<NodeVersionInfo>, String> {
+    tokio::task::spawn_blocking(NodeManager::get_available_versions)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn set_active_node_version(version: String, state: State<'_, AppState>) -> Result<String, String> {
-    let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
-    settings.active_node_version = version.clone();
-    let sites = state.sites.lock().map_err(|e| e.to_string())?;
-    state.config.save(&settings, &sites)?;
-    let _ = NodeManager::set_active_version(&version);
-    Ok(format!("Active Node.js set to {}", version))
+pub async fn set_active_node_version(version: String, app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        {
+            let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
+            settings.active_node_version = version.clone();
+            let sites = state.sites.lock().map_err(|e| e.to_string())?;
+            state.config.save(&settings, &sites)?;
+        }
+        let _ = NodeManager::set_active_version(&version);
+        Ok(format!("Active Node.js set to {}", version))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -581,8 +695,13 @@ pub fn toggle_package_manager(manager: String, enable: bool) -> Result<String, S
 }
 
 #[tauri::command]
-pub fn get_mysql_status(state: State<'_, AppState>) -> MysqlStatus {
-    state.mysql.get_status()
+pub async fn get_mysql_status(app: AppHandle) -> Result<MysqlStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.mysql.get_status()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -601,8 +720,13 @@ pub fn restart_mysql(state: State<'_, AppState>) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn list_databases(state: State<'_, AppState>) -> Vec<DatabaseInfo> {
-    state.mysql.list_databases()
+pub async fn list_databases(app: AppHandle) -> Result<Vec<DatabaseInfo>, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.mysql.list_databases()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -621,38 +745,67 @@ pub fn open_database_client(database: Option<String>, state: State<'_, AppState>
 }
 
 #[tauri::command]
-pub fn setup_root_ca(state: State<'_, AppState>) -> Result<String, String> {
-    let res = state.ssl.trust_root_ca_in_keychain()?;
-    let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
-    settings.root_ca_installed = true;
-    let sites = state.sites.lock().map_err(|e| e.to_string())?;
-    state.config.save(&settings, &sites)?;
-    Ok(res)
+pub async fn setup_root_ca(app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let res = state.ssl.trust_root_ca_in_keychain()?;
+        let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
+        settings.root_ca_installed = true;
+        let settings_snapshot = settings.clone();
+        drop(settings);
+        let sites = state.sites.lock().map_err(|e| e.to_string())?;
+        state.config.save(&settings_snapshot, &sites)?;
+        Ok(res)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn setup_dns_resolver(state: State<'_, AppState>) -> Result<String, String> {
-    let res = DnsResolverManager::configure_resolver()?;
-    let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
-    settings.dns_resolver_configured = true;
-    let sites = state.sites.lock().map_err(|e| e.to_string())?;
-    state.config.save(&settings, &sites)?;
-    Ok(res)
+pub async fn setup_dns_resolver(app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let res = DnsResolverManager::configure_resolver()?;
+        let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
+        settings.dns_resolver_configured = true;
+        let settings_snapshot = settings.clone();
+        drop(settings);
+        let sites = state.sites.lock().map_err(|e| e.to_string())?;
+        state.config.save(&settings_snapshot, &sites)?;
+        Ok(res)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn get_service_health(state: State<'_, AppState>) -> ServiceHealth {
-    state.services.get_service_health()
+pub async fn get_service_health(app: AppHandle) -> Result<ServiceHealth, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.services.get_service_health()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn start_all_services(state: State<'_, AppState>) -> Result<String, String> {
-    state.services.start_all()
+pub async fn start_all_services(app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.services.start_all()
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn stop_all_services(state: State<'_, AppState>) -> Result<String, String> {
-    state.services.stop_all()
+pub async fn stop_all_services(app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.services.stop_all()
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -670,13 +823,20 @@ pub async fn pick_folder() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-pub fn restart_all_services(state: State<'_, AppState>) -> Result<String, String> {
-    state.services.restart_all()
+pub async fn restart_all_services(app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.services.restart_all()
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn get_dependencies() -> Vec<DependencyItem> {
-    DependencyManager::check_dependencies()
+pub async fn get_dependencies() -> Result<Vec<DependencyItem>, String> {
+    tokio::task::spawn_blocking(DependencyManager::check_dependencies)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -707,18 +867,23 @@ pub async fn install_all_missing_dependencies(app: AppHandle) -> Result<String, 
 }
 
 #[tauri::command]
-pub fn is_first_run_needed(state: State<'_, AppState>) -> bool {
-    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
-    if !settings.initial_setup_completed {
-        return true;
-    }
-    if !state.ssl.is_ca_trusted_in_system() {
-        return true;
-    }
-    if !DnsResolverManager::is_resolver_configured() {
-        return true;
-    }
-    DependencyManager::is_first_run_needed()
+pub async fn is_first_run_needed(app: AppHandle) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+        if !settings.initial_setup_completed {
+            return true;
+        }
+        if !state.ssl.is_ca_trusted_in_system() {
+            return true;
+        }
+        if !DnsResolverManager::is_resolver_configured() {
+            return true;
+        }
+        DependencyManager::is_first_run_needed()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -810,31 +975,40 @@ pub async fn run_initial_setup(
 }
 
 #[tauri::command]
-pub fn auto_configure_routing(state: State<'_, AppState>) -> Result<String, String> {
-    let mut messages = Vec::new();
+pub async fn auto_configure_routing(app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut messages = Vec::new();
 
-    // 1. Root CA
-    match state.ssl.trust_root_ca_in_keychain() {
-        Ok(m) => messages.push(format!("Root CA: {}", m)),
-        Err(e) => return Err(format!("Root CA setup failed: {}", e)),
-    }
-
-    // 2. DNS Resolver
-    match DnsResolverManager::configure_resolver() {
-        Ok(m) => messages.push(format!("DNS Resolver: {}", m)),
-        Err(e) => return Err(format!("DNS setup failed: {}", e)),
-    }
-
-    // Update settings
-    if let Ok(mut settings) = state.settings.lock() {
-        settings.root_ca_installed = state.ssl.is_ca_trusted_in_system();
-        settings.dns_resolver_configured = DnsResolverManager::is_resolver_configured();
-        if let Ok(sites) = state.sites.lock() {
-            let _ = state.config.save(&settings, &sites);
+        // 1. Root CA
+        match state.ssl.trust_root_ca_in_keychain() {
+            Ok(m) => messages.push(format!("Root CA: {}", m)),
+            Err(e) => return Err(format!("Root CA setup failed: {}", e)),
         }
-    }
 
-    Ok(messages.join(" | "))
+        // 2. DNS Resolver
+        match DnsResolverManager::configure_resolver() {
+            Ok(m) => messages.push(format!("DNS Resolver: {}", m)),
+            Err(e) => return Err(format!("DNS setup failed: {}", e)),
+        }
+
+        // Update settings
+        let ca_trusted = state.ssl.is_ca_trusted_in_system();
+        let dns_configured = DnsResolverManager::is_resolver_configured();
+        if let Ok(mut settings) = state.settings.lock() {
+            settings.root_ca_installed = ca_trusted;
+            settings.dns_resolver_configured = dns_configured;
+            let settings_snapshot = settings.clone();
+            drop(settings);
+            if let Ok(sites) = state.sites.lock() {
+                let _ = state.config.save(&settings_snapshot, &sites);
+            }
+        }
+
+        Ok(messages.join(" | "))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -843,21 +1017,35 @@ pub fn check_passwordless_sudo() -> bool {
 }
 
 #[tauri::command]
-pub fn enable_passwordless_sudo(state: State<'_, AppState>) -> Result<String, String> {
-    let res = crate::privilege::PrivilegeManager::enable_passwordless_sudo()?;
-    let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
-    settings.passwordless_sudo = true;
-    let sites = state.sites.lock().map_err(|e| e.to_string())?;
-    let _ = state.config.save(&settings, &sites);
-    Ok(res)
+pub async fn enable_passwordless_sudo(app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let res = crate::privilege::PrivilegeManager::enable_passwordless_sudo()?;
+        let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
+        settings.passwordless_sudo = true;
+        let settings_snapshot = settings.clone();
+        drop(settings);
+        let sites = state.sites.lock().map_err(|e| e.to_string())?;
+        let _ = state.config.save(&settings_snapshot, &sites);
+        Ok(res)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn disable_passwordless_sudo(state: State<'_, AppState>) -> Result<String, String> {
-    let res = crate::privilege::PrivilegeManager::disable_passwordless_sudo()?;
-    let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
-    settings.passwordless_sudo = false;
-    let sites = state.sites.lock().map_err(|e| e.to_string())?;
-    let _ = state.config.save(&settings, &sites);
-    Ok(res)
+pub async fn disable_passwordless_sudo(app: AppHandle) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let res = crate::privilege::PrivilegeManager::disable_passwordless_sudo()?;
+        let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
+        settings.passwordless_sudo = false;
+        let settings_snapshot = settings.clone();
+        drop(settings);
+        let sites = state.sites.lock().map_err(|e| e.to_string())?;
+        let _ = state.config.save(&settings_snapshot, &sites);
+        Ok(res)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

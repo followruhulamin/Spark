@@ -20,7 +20,7 @@ impl MysqlManager {
 
     pub fn get_status(&self) -> MysqlStatus {
         let is_running = self.check_is_running();
-        let databases = self.list_databases();
+        let databases = self.list_databases_if_running(is_running);
 
         MysqlStatus {
             running: is_running,
@@ -33,30 +33,18 @@ impl MysqlManager {
     }
 
     pub fn check_is_running(&self) -> bool {
-        // Check port 3306
-        let lsof = Command::new("lsof")
-            .args(["-i", ":3306", "-sTCP:LISTEN"])
-            .output();
-
-        if let Ok(output) = lsof {
-            if output.status.success() && !output.stdout.is_empty() {
-                return true;
-            }
+        // Fast TCP probe on port 3306
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 3306));
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80)).is_ok() {
+            return true;
         }
 
-        // Check brew services info
-        let brew = Command::new("brew")
-            .args(["services", "info", "mysql", "--json"])
-            .output();
-
-        if let Ok(output) = brew {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                return stdout.contains("\"running\":true");
-            }
-        }
-
-        false
+        // Fallback to exact process name check
+        Command::new("pgrep")
+            .args(["-x", "mysqld"])
+            .output()
+            .map(|o| o.status.success() && !o.stdout.is_empty())
+            .unwrap_or(false)
     }
 
     pub fn start(&self) -> Result<String, String> {
@@ -103,31 +91,37 @@ impl MysqlManager {
     }
 
     pub fn list_databases(&self) -> Vec<DatabaseInfo> {
-        // Query mysql CLI if accessible
+        self.list_databases_if_running(self.check_is_running())
+    }
+
+    pub fn list_databases_if_running(&self, is_running: bool) -> Vec<DatabaseInfo> {
+        // Query mysql CLI only when MySQL is actually running
         let mut dbs = Vec::new();
 
-        let query = "SELECT table_schema, ROUND(SUM(data_length + index_length)), COUNT(table_name) FROM information_schema.tables GROUP BY table_schema;";
-        let output = Command::new("mysql")
-            .args(["-u", "root", "-e", query, "--batch", "--skip-column-names"])
-            .output();
+        if is_running {
+            let query = "SELECT table_schema, ROUND(SUM(data_length + index_length)), COUNT(table_name) FROM information_schema.tables GROUP BY table_schema;";
+            let output = Command::new("mysql")
+                .args(["-u", "root", "-e", query, "--batch", "--skip-column-names"])
+                .output();
 
-        if let Ok(out) = output {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                for line in stdout.lines() {
-                    let parts: Vec<&str> = line.split('\t').collect();
-                    if parts.len() >= 3 {
-                        let name = parts[0];
-                        let size: u64 = parts[1].parse().unwrap_or(0);
-                        let tables: usize = parts[2].parse().unwrap_or(0);
-                        
-                        dbs.push(DatabaseInfo {
-                            name: name.to_string(),
-                            size_bytes: size,
-                            size_formatted: format_bytes(size),
-                            table_count: tables,
-                            collation: "utf8mb4_unicode_ci".to_string(),
-                        });
+            if let Ok(out) = output {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    for line in stdout.lines() {
+                        let parts: Vec<&str> = line.split('\t').collect();
+                        if parts.len() >= 3 {
+                            let name = parts[0];
+                            let size: u64 = parts[1].parse().unwrap_or(0);
+                            let tables: usize = parts[2].parse().unwrap_or(0);
+                            
+                            dbs.push(DatabaseInfo {
+                                name: name.to_string(),
+                                size_bytes: size,
+                                size_formatted: format_bytes(size),
+                                table_count: tables,
+                                collation: "utf8mb4_unicode_ci".to_string(),
+                            });
+                        }
                     }
                 }
             }

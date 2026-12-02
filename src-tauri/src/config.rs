@@ -92,11 +92,13 @@ impl ConfigStore {
                             format!("{}.test", clean)
                         };
                         let framework = Self::detect_framework(&path);
+                        let is_laravel = Self::is_laravel_project(&path);
                         let is_secured = ssl.is_site_secured(&domain);
 
                         if let Some(existing) = site_map.get_mut(&path_str) {
                             existing.secured = is_secured;
                             existing.framework = framework;
+                            existing.is_laravel = is_laravel;
                         } else {
                             site_map.insert(
                                 path_str.clone(),
@@ -109,6 +111,7 @@ impl ConfigStore {
                                     secured: is_secured,
                                     favorite: false,
                                     framework,
+                                    is_laravel,
                                     created_at: Utc::now().to_rfc3339(),
                                 },
                             );
@@ -118,11 +121,34 @@ impl ConfigStore {
             }
         }
 
+        // Refresh metadata for all sites (including linked sites outside project_paths)
+        for site in site_map.values_mut() {
+            site.secured = ssl.is_site_secured(&site.domain);
+            let site_path = Path::new(&site.path);
+            if site_path.exists() {
+                site.is_laravel = Self::is_laravel_project(site_path);
+                site.framework = Self::detect_framework(site_path);
+            }
+        }
+
         let mut result: Vec<Site> = site_map.into_values().collect();
         result.sort_by(|a, b| {
             b.favorite.cmp(&a.favorite).then_with(|| a.name.cmp(&b.name))
         });
         result
+    }
+
+    pub fn is_laravel_project(dir: &Path) -> bool {
+        if dir.join("artisan").exists() {
+            return true;
+        }
+        let composer = dir.join("composer.json");
+        if let Ok(content) = fs::read_to_string(&composer) {
+            if content.contains("\"laravel/framework\"") {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn detect_framework(dir: &Path) -> FrameworkType {

@@ -47,8 +47,17 @@ impl SslManager {
         if !cert_path.exists() {
             return false;
         }
+        let path_str = cert_path.to_string_lossy();
+        if Command::new("security")
+            .args(["verify-cert", "-p", "ssl", "-c", &path_str])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
         Command::new("security")
-            .args(["verify-cert", "-c", &cert_path.to_string_lossy()])
+            .args(["verify-cert", "-c", &path_str])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -96,37 +105,47 @@ impl SslManager {
     /// Trust the Root CA in the macOS System Keychain using PrivilegeManager
     pub fn trust_root_ca_in_keychain(&self) -> Result<String, String> {
         self.ensure_root_ca()?;
-        let cert_path = self.ca_cert_path();
-        let cert_path_str = cert_path.to_string_lossy();
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/Users/ruhulamin"));
-        let user_keychain = home.join("Library/Keychains/login.keychain-db");
 
-        // 1. Immediately trust in User login keychain with SSL policy (no admin prompt needed)
-        let _ = Command::new("security")
-            .args([
-                "add-trusted-cert",
-                "-p", "ssl",
-                "-p", "basic",
-                "-r", "trustRoot",
-                "-k", &user_keychain.to_string_lossy(),
-                &cert_path_str,
-            ])
-            .output();
-
-        // 2. If already trusted in System keychain, avoid prompting!
+        // Check trust BEFORE running any security add-trusted-cert command to avoid redundant prompts
         if self.is_ca_trusted_in_system() {
             return Ok("Spark Root CA is already trusted in Keychain".to_string());
         }
 
-        // 3. Register in System keychain via PrivilegeManager
+        let cert_path = self.ca_cert_path();
+        let cert_path_str = cert_path.to_string_lossy();
+
+        // 1. Register in System keychain via PrivilegeManager first
         let cmd = format!(
             "security add-trusted-cert -d -p ssl -p basic -r trustRoot -k /Library/Keychains/System.keychain '{}'",
             cert_path_str
         );
-
         let _ = crate::privilege::PrivilegeManager::run_privileged(&cmd);
 
-        Ok("Root CA successfully added and trusted in macOS Keychain".to_string())
+        if self.is_ca_trusted_in_system() {
+            return Ok("Root CA successfully added and trusted in macOS Keychain".to_string());
+        }
+
+        // 2. Fallback to User login keychain only if System keychain did not establish trust
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/Users/ruhulamin"));
+        let user_keychain = home.join("Library/Keychains/login.keychain-db");
+        if user_keychain.exists() {
+            let _ = Command::new("security")
+                .args([
+                    "add-trusted-cert",
+                    "-p", "ssl",
+                    "-p", "basic",
+                    "-r", "trustRoot",
+                    "-k", &user_keychain.to_string_lossy(),
+                    &cert_path_str,
+                ])
+                .output();
+        }
+
+        if self.is_ca_trusted_in_system() {
+            Ok("Root CA successfully added and trusted in macOS Keychain".to_string())
+        } else {
+            Err("Root CA trust was not granted in macOS Keychain".to_string())
+        }
     }
 
     /// Generate a per-site leaf certificate for <domain>.test and *.<domain>.test

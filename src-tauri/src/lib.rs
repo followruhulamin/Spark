@@ -69,36 +69,6 @@ pub fn run() {
     let (mut initial_settings, initial_sites) = config_store.load();
     let _ = ssl_manager.ensure_root_ca();
 
-    // 1. Automatically trust Root CA in user login keychain if needed (does not require admin password prompt)
-    if let Some(home) = dirs::home_dir() {
-        let user_keychain = home.join("Library/Keychains/login.keychain-db");
-        if user_keychain.exists() && ssl_manager.ca_cert_path().exists() {
-            let _ = std::process::Command::new("security")
-                .args([
-                    "add-trusted-cert",
-                    "-p", "ssl",
-                    "-p", "basic",
-                    "-r", "trustRoot",
-                    "-k", &user_keychain.to_string_lossy(),
-                    &ssl_manager.ca_cert_path().to_string_lossy(),
-                ])
-                .output();
-        }
-    }
-
-    // 2. If passwordless sudo is configured, automatically trust Root CA in System keychain and setup DNS route
-    if privilege::PrivilegeManager::can_run_sudo_without_password() {
-        if !ssl_manager.is_ca_trusted_in_system() {
-            let _ = ssl_manager.trust_root_ca_in_keychain();
-        }
-        if !dns::DnsResolverManager::is_resolver_configured() {
-            let _ = dns::DnsResolverManager::configure_resolver();
-        }
-        if !dns::DnsResolverManager::is_dnsmasq_configured() || !dns::DnsResolverManager::is_dnsmasq_running() {
-            let _ = dns::DnsResolverManager::ensure_dnsmasq_configured_and_running();
-        }
-    }
-
     let scanned_sites = config_store.scan_project_paths(
         &initial_settings.project_paths,
         &initial_sites,
@@ -109,21 +79,17 @@ pub fn run() {
     initial_settings.dns_resolver_configured = dns::DnsResolverManager::is_resolver_configured();
     initial_settings.passwordless_sudo = privilege::PrivilegeManager::is_passwordless_sudo_configured();
 
-    // 3. If Root CA & DNS are configured, check if we can mark initial_setup_completed
-    if initial_settings.root_ca_installed && initial_settings.dns_resolver_configured && !initial_settings.initial_setup_completed {
-        let deps = dependencies::DependencyManager::check_dependencies();
-        let all_required = !deps.iter().any(|d| d.is_required && !d.is_installed);
-        if all_required {
-            initial_settings.initial_setup_completed = true;
-            let _ = config_store.save(&initial_settings, &scanned_sites);
-        }
+    let sites_changed = scanned_sites.len() != initial_sites.len()
+        || scanned_sites.iter().any(|s| {
+            initial_sites
+                .iter()
+                .find(|old| old.id == s.id && old.path == s.path)
+                .map(|old| old.is_laravel != s.is_laravel || old.framework != s.framework)
+                .unwrap_or(true)
+        });
+    if sites_changed {
+        let _ = config_store.save(&initial_settings, &scanned_sites);
     }
-
-    // 4. Ensure FastCGI pool sockets and Nginx daemon are active
-    php_manager::PhpManager::ensure_all_fpm_configured_and_running();
-    service_manager.ensure_nginx_running();
-
-    let _ = service_manager.sync_vhosts(&scanned_sites, Some(&initial_settings.active_php_version));
 
     let app_state = AppState {
         config: config_store,
@@ -148,11 +114,63 @@ pub fn run() {
                 set_dock_icon();
             }
             let handle = app.handle();
-            let state = app.state::<AppState>();
-            state.services.ensure_nginx_running();
             if let Err(err) = tray::create_tray(handle) {
                 eprintln!("[Spark] Failed to create system tray: {err}");
             }
+
+            let bg_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let state = bg_handle.state::<AppState>();
+
+                if privilege::PrivilegeManager::can_run_sudo_without_password() {
+                    if !state.ssl.is_ca_trusted_in_system() {
+                        let _ = state.ssl.trust_root_ca_in_keychain();
+                    }
+                    if !dns::DnsResolverManager::is_resolver_configured() {
+                        let _ = dns::DnsResolverManager::configure_resolver();
+                    }
+                    if !dns::DnsResolverManager::is_dnsmasq_configured()
+                        || !dns::DnsResolverManager::is_dnsmasq_running()
+                    {
+                        let _ = dns::DnsResolverManager::ensure_dnsmasq_configured_and_running();
+                    }
+                }
+
+                php_manager::PhpManager::ensure_all_fpm_configured_and_running();
+                state.services.ensure_nginx_running();
+
+                let sites_snapshot = state.sites.lock().unwrap().clone();
+                let active_php = state.settings.lock().unwrap().active_php_version.clone();
+                let _ = state.services.sync_vhosts(&sites_snapshot, Some(&active_php));
+
+                let root_ca_installed = state.ssl.is_ca_trusted_in_system();
+                let dns_resolver_configured = dns::DnsResolverManager::is_resolver_configured();
+                let passwordless_sudo =
+                    privilege::PrivilegeManager::is_passwordless_sudo_configured();
+
+                let should_check_first_run = {
+                    let mut settings = state.settings.lock().unwrap();
+                    settings.root_ca_installed = root_ca_installed;
+                    settings.dns_resolver_configured = dns_resolver_configured;
+                    settings.passwordless_sudo = passwordless_sudo;
+                    root_ca_installed
+                        && dns_resolver_configured
+                        && !settings.initial_setup_completed
+                };
+
+                if should_check_first_run {
+                    let deps = dependencies::DependencyManager::check_dependencies();
+                    let all_required = !deps.iter().any(|d| d.is_required && !d.is_installed);
+                    if all_required {
+                        let mut settings = state.settings.lock().unwrap();
+                        settings.initial_setup_completed = true;
+                        let settings_snapshot = settings.clone();
+                        drop(settings);
+                        let _ = state.config.save(&settings_snapshot, &sites_snapshot);
+                    }
+                }
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
