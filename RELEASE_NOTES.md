@@ -1,21 +1,26 @@
-# ⚡ Spark v0.1.6 — Brand Identity & Native Menu Bar Icon Refresh
+# ⚡ Spark v0.1.7 — Async Performance, Instant Startup & Enhanced Laravel Detection
 
-This release introduces Spark's refreshed brand identity and a redesigned native macOS menu bar status icon, alongside full cleanup of legacy assets and an updated multi-resolution bundle icon pipeline.
+This release transitions Spark's backend commands to non-blocking async execution, moves system startup checks to a background thread for instant UI launch, and enhances Laravel + frontend stack detection.
 
 ---
 
-## 🛠️ What's Changed in v0.1.6
+## 🛠️ What's Changed in v0.1.7
 
-### 🎨 Refreshed Visual Identity & App Icon
-- **New Logo Emblem (`logo.svg`)**: Vibrant gradient squircle with crisp white Spark monogram used across the app UI (Header, Update modals, Onboarding) and compiled into high-resolution multi-size app bundles (`icon.icns`, `icon.ico`, `icon.png`, `1024x1024`).
-- **Native macOS Menu Bar Template Icon (`icon.svg`)**: Pixel-perfect 44×44 (22pt @2x) monochrome template status item with anti-aliased alpha mask that seamlessly adapts to macOS light/dark modes and wallpaper translucency.
-- **Legacy Asset Cleanup**: Purged deprecated and starter SVGs (`spark.svg`, `spark-mono.svg`, `vite.svg`, `tauri.svg`, `react.svg`).
-- **Automated Multi-Resolution Generator**: Updated `generate_icon.py` and `export_all_icons.py` to compile native icons directly from the new SVG assets using macOS `swift` and `iconutil`.
+### ⚡ Async Backend & Non-Blocking Startup
+- **Async Tauri Commands**: Converted Tauri commands across `commands.rs`, `dependencies.rs`, `mysql_manager.rs`, `php_manager.rs`, `services.rs`, and `ssl.rs` to async using `tokio::task::spawn_blocking` so file and service operations never freeze the UI thread.
+- **Instant Window Launch**: Moved startup Root CA trust, DNS resolver/dnsmasq initialization, PHP-FPM/Nginx startup, vhost syncing, and first-run checks to a background thread in `lib.rs` so the app opens immediately.
+
+### 🔍 Improved Laravel & Stack Detection
+- **Dual Stack Badges**: Added `is_laravel` project detection (checking `artisan` and `composer.json`) and dual framework badges in `SiteRow.tsx` (e.g., `Laravel` alongside `React`, `Vue`, `Svelte`, or `Livewire`).
+- **Linked Site Refresh & Search**: Refreshed framework and Laravel metadata for linked sites outside parked paths, and enabled searching by `laravel` in `SiteList.tsx`.
+
+### 🌐 Local DNS Hardening
+- **Isolated `.test` Resolution**: Added `local=/test/` to `dnsmasq.d/spark.conf` in `dns.rs` so `.test` queries never leak to upstream DNS servers.
 
 ---
 
 ## 📦 Downloads & Verification
 
-- **Version**: `v0.1.6`
+- **Version**: `v0.1.7`
 - **Platform**: macOS 12.0+ (Apple Silicon `arm64` & Intel `x86_64`)
 - **Bundle**: `Spark.app`
