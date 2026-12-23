@@ -1,29 +1,29 @@
-# ⚡ Spark v0.1.9 — Missing Folder Detection & One-Click Re-Link
+# ⚡ Spark v0.1.10 — Standalone React App Support & Updater Fix
 
-This release adds automatic detection for missing site folders (such as disconnected external SSDs or moved project directories), one-click folder re-linking directly from the site list, and automatic 5-second disk presence refresh.
+This release adds standalone **React App (Vite + TypeScript)** scaffolding and SPA virtual host serving, along with UI polish and a macOS updater tarball fix.
 
 ---
 
-## ✨ What's New in v0.1.9
+## ✨ What's New in v0.1.10
 
-### 📁 Missing Folder Detection ("Not Found" Tag)
-- Automatically detects when a tracked site's directory is missing on disk (e.g., an external SSD is disconnected or a folder was moved).
-- Displays an amber **Not Found** badge alongside a dimmed row and disables open/terminal/move actions without breaking or removing the site from Spark.
-- Guards directory creation against `/Volumes/` paths so unmounted external drives are never created as ghost folders.
-- Supports filtering missing sites by searching `"not found"` or `"missing"`.
+### ⚛️ Standalone React App Support (Vite + TypeScript)
+- Added a **React App** (`Vite + TS`) option to the **Framework & Starter Kit** selector in the Create App card (3×2 grid with clarified Laravel starter kit labels).
+- Automatically scaffolds a Vite + React + TypeScript project (`npx create-vite@latest --template react-ts --no-immediate --no-interactive`), runs `npm install`, builds `dist/`, and configures local HTTPS certificates.
+- Streams real-time `stdout` and `stderr` output concurrently into the Scaffolding Engine terminal modal.
 
-### 🔗 One-Click Folder Re-Linking ("Link" Button)
-- Adds a compact **Link** button right beside the **Not Found** badge (and a **Link Folder** option in the site menu).
-- Lets you pick a new folder location, updates the site path and framework metadata, and automatically reloads Nginx while preserving domain, SSL, PHP version, and favorite settings.
+### 🌐 SPA Virtual Host Support
+- Nginx virtual hosts for standalone React, Vue, Svelte, and Static apps automatically detect `dist/index.html`, `build/index.html`, or `public/index.html` (avoiding Vite's asset-only `public/` directory).
+- Generates clean SPA fallback routing (`try_files $uri $uri/ /index.html;`) without PHP-FPM FastCGI configuration.
 
-### 🔄 Automatic 5-Second Disk Refresh
-- Polls tracked site directory presence every 5 seconds (paused when the window is hidden, and immediately checked on window focus/visibility).
-- Reconnecting an external drive or restoring a folder automatically brings sites back to normal and re-syncs Nginx virtual hosts without restarting Spark.
+### 🛠️ UI & Updater Polish
+- Displays the `Atom` icon for standalone React apps and hides **Change PHP Version** for non-PHP/non-Laravel sites.
+- Ensures pre-stream scaffolding errors appear clearly in `ScaffoldProgressModal`, and wraps long updater error messages cleanly in `UpdateModal`.
+- Strips macOS AppleDouble (`._*`) extended-attribute metadata entries from `.app.tar.gz` updater bundles in `release.sh` with Python `tarfile` verification.
 
 ---
 
 ## 📦 Downloads & Verification
 
-- **Version**: `v0.1.9`
+- **Version**: `v0.1.10`
 - **Platform**: macOS 12.0+ (Apple Silicon `arm64` & Intel `x86_64`)
 - **Bundle**: `Spark.app`
