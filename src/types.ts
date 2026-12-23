@@ -1,4 +1,4 @@
-export type StarterKit = 'none' | 'react' | 'vue' | 'svelte' | 'livewire';
+export type StarterKit = 'none' | 'react' | 'vue' | 'svelte' | 'livewire' | 'react-app';
 
 export type SupportedIde = 'antigravity' | 'cursor' | 'vscode' | 'zed';
 

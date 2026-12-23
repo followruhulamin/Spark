@@ -13,6 +13,7 @@ import {
   FolderX,
   FolderInput,
   Box,
+  Atom,
   MoreVertical,
   Unlink,
   Link as LinkIcon,
@@ -200,7 +201,11 @@ export const SiteRow: React.FC<SiteRowProps> = ({
             isMissing ? 'opacity-50' : ''
           }`}
         >
-          <Box className={`w-4 h-4 ${primaryBadge.color}`} />
+          {!isLaravelSite && site.framework === 'react' ? (
+            <Atom className={`w-4 h-4 ${primaryBadge.color}`} />
+          ) : (
+            <Box className={`w-4 h-4 ${primaryBadge.color}`} />
+          )}
         </div>
 
         {/* Domain & Path */}
@@ -395,16 +400,18 @@ export const SiteRow: React.FC<SiteRowProps> = ({
                 <span>Open in Terminal</span>
               </button>
 
-              <button
-                onClick={() => {
-                  setIsMenuOpen(false);
-                  setIsPhpModalOpen(true);
-                }}
-                className="w-full text-left px-3 py-2 hover:bg-white/[0.08] transition flex items-center space-x-2.5 text-white/80 hover:text-white"
-              >
-                <FileCode className="w-3.5 h-3.5 text-purple-400 shrink-0" />
-                <span>Change PHP Version</span>
-              </button>
+              {(isLaravelSite || site.framework === 'php') && (
+                <button
+                  onClick={() => {
+                    setIsMenuOpen(false);
+                    setIsPhpModalOpen(true);
+                  }}
+                  className="w-full text-left px-3 py-2 hover:bg-white/[0.08] transition flex items-center space-x-2.5 text-white/80 hover:text-white"
+                >
+                  <FileCode className="w-3.5 h-3.5 text-purple-400 shrink-0" />
+                  <span>Change PHP Version</span>
+                </button>
+              )}
 
               <button
                 onClick={() => {

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { GitBranch, Link as LinkIcon, Sparkles, Box, Check, ArrowRight, Loader2 } from 'lucide-react';
+import { GitBranch, Link as LinkIcon, Sparkles, Box, Atom, Check, ArrowRight, Loader2 } from 'lucide-react';
 import { StarterKit } from '../types';
 
 interface CreateAppCardProps {
@@ -17,43 +17,52 @@ interface KitOption {
   tagline: string;
   iconBg: string;
   badge?: string;
+  isStandalone?: boolean;
 }
 
 const STARTER_KITS: KitOption[] = [
   {
     id: 'none',
-    title: 'No Starter Kit',
+    title: 'Laravel',
     tagline: 'Standard clean Laravel installation',
     iconBg: 'from-red-500/20 to-red-600/30 text-red-400',
     badge: 'Classic',
   },
   {
     id: 'react',
-    title: 'React',
+    title: 'Laravel + React',
     tagline: 'Breeze / Inertia.js with React & TypeScript',
     iconBg: 'from-cyan-500/20 to-cyan-600/30 text-cyan-400',
-    badge: 'SPA / SSR',
+    badge: 'Inertia',
   },
   {
     id: 'vue',
-    title: 'Vue',
+    title: 'Laravel + Vue',
     tagline: 'Breeze / Inertia.js with Vue 3 & Composition API',
     iconBg: 'from-emerald-500/20 to-emerald-600/30 text-emerald-400',
     badge: 'Popular',
   },
   {
     id: 'svelte',
-    title: 'Svelte',
+    title: 'Laravel + Svelte',
     tagline: 'Breeze / Inertia.js with Svelte 5 reactive core',
     iconBg: 'from-orange-500/20 to-orange-600/30 text-orange-400',
     badge: 'Lightweight',
   },
   {
     id: 'livewire',
-    title: 'Livewire',
+    title: 'Laravel + Livewire',
     tagline: 'Full-stack Laravel with Livewire 3 & Alpine',
     iconBg: 'from-pink-500/20 to-pink-600/30 text-pink-400',
     badge: 'Dynamic',
+  },
+  {
+    id: 'react-app',
+    title: 'React App',
+    tagline: 'Standalone React + TypeScript app powered by Vite',
+    iconBg: 'from-sky-500/20 to-cyan-500/30 text-sky-400',
+    badge: 'Vite + TS',
+    isStandalone: true,
   },
 ];
 
@@ -174,12 +183,12 @@ export const CreateAppCard: React.FC<CreateAppCardProps> = ({
           {error && <p className="mt-1 text-xs text-red-400">{error}</p>}
         </div>
 
-        {/* Starter Kit Selector Cards (5-Grid) */}
+        {/* Framework & Starter Kit Cards (3x2 Grid) */}
         <div>
           <label className="block text-xs font-medium text-white/75 mb-2">
-            Starter Kit Selector
+            Framework &amp; Starter Kit
           </label>
-          <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
             {STARTER_KITS.map((kit) => {
               const isSelected = selectedKit === kit.id;
               return (
@@ -194,7 +203,11 @@ export const CreateAppCard: React.FC<CreateAppCardProps> = ({
                 >
                   <div className="flex items-start justify-between mb-2">
                     <div className={`p-1.5 rounded-lg bg-gradient-to-br ${kit.iconBg}`}>
-                      <Box className="w-4 h-4" />
+                      {kit.isStandalone ? (
+                        <Atom className="w-4 h-4" />
+                      ) : (
+                        <Box className="w-4 h-4" />
+                      )}
                     </div>
                     {kit.badge && (
                       <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-white/60 border border-white/[0.06]">
@@ -220,7 +233,11 @@ export const CreateAppCard: React.FC<CreateAppCardProps> = ({
         {/* Action Bar */}
         <div className="flex items-center justify-between pt-3 border-t border-white/[0.08]">
           <div className="flex items-center space-x-2 text-xs text-white/40">
-            <span>Configures .env, local database, and HTTPS automatically</span>
+            <span>
+              {selectedKit === 'react-app'
+                ? 'Scaffolds Vite + React + TypeScript, builds dist/, and configures HTTPS automatically'
+                : 'Configures .env, local database, and HTTPS automatically'}
+            </span>
           </div>
 
           <div className="flex items-center space-x-2">

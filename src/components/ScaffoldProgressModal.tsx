@@ -83,7 +83,7 @@ export const ScaffoldProgressModal: React.FC<ScaffoldProgressModalProps> = ({
 
         {/* Live Terminal Output */}
         <div className="p-4 bg-[#121216] font-mono text-xs text-white/80 overflow-y-auto flex-1 space-y-1 select-text">
-          {logs.length === 0 ? (
+          {logs.length === 0 && !error ? (
             <div className="text-white/30 italic">Initializing background process...</div>
           ) : (
             logs.map((log, index) => (
@@ -97,6 +97,12 @@ export const ScaffoldProgressModal: React.FC<ScaffoldProgressModalProps> = ({
                 <span className="break-all whitespace-pre-wrap">{log.message}</span>
               </div>
             ))
+          )}
+          {error && !logs.some((log) => log.is_error) && (
+            <div className="flex items-start space-x-2 text-red-400">
+              <span className="text-white/30 shrink-0 select-none">&gt;</span>
+              <span className="break-all whitespace-pre-wrap">{error}</span>
+            </div>
           )}
           <div ref={terminalEndRef} />
         </div>

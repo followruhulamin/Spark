@@ -1,10 +1,11 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tauri::{AppHandle, Emitter};
 use crate::models::{CreateAppParams, FrameworkType, ScaffoldLogEvent, Site};
 use crate::mysql_manager::MysqlManager;
+use crate::node_manager::NodeManager;
 use crate::ssl::SslManager;
 
 pub struct ScaffoldingEngine;
@@ -65,6 +66,237 @@ impl ScaffoldingEngine {
         .map_err(|e| format!("Scaffolding task failed: {}", e))?
     }
 
+    fn sanitize_app_name(app_name: &str) -> String {
+        let mut cleaned = String::new();
+        let mut last_dash = false;
+        for ch in app_name.trim().to_lowercase().chars() {
+            if ch.is_ascii_alphanumeric() || ch == '.' {
+                cleaned.push(ch);
+                last_dash = false;
+            } else if ch == ' ' || ch == '_' || ch == '-' {
+                if !last_dash && !cleaned.is_empty() {
+                    cleaned.push('-');
+                    last_dash = true;
+                }
+            }
+        }
+        let trimmed = cleaned.trim_matches(|c| c == '-' || c == '.');
+        trimmed.strip_suffix(".test").unwrap_or(trimmed).to_string()
+    }
+
+    fn resolve_node_bins() -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+        let find_bin = |name: &str| -> Option<PathBuf> {
+            Command::new("which")
+                .arg(name)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+        };
+
+        if let (Some(npm), Some(npx)) = (find_bin("npm"), find_bin("npx")) {
+            let bin_dir = npm.parent().map(Path::to_path_buf);
+            return Ok((npm, npx, bin_dir));
+        }
+
+        let versions = NodeManager::get_available_versions();
+        let candidate = versions
+            .iter()
+            .find(|v| v.is_installed && v.is_active && !v.binary_path.is_empty())
+            .or_else(|| versions.iter().find(|v| v.is_installed && !v.binary_path.is_empty()));
+
+        if let Some(node_info) = candidate {
+            if let Some(bin_dir) = Path::new(&node_info.binary_path).parent() {
+                let npm = bin_dir.join("npm");
+                let npx = bin_dir.join("npx");
+                if npm.exists() && npx.exists() {
+                    return Ok((npm, npx, Some(bin_dir.to_path_buf())));
+                }
+            }
+        }
+
+        Err("Node.js / npm is not installed. Please install Node.js in Settings -> Dependencies or Node.js first.".to_string())
+    }
+
+    fn run_streaming_command(
+        app_handle: &AppHandle,
+        step: &str,
+        bin: &Path,
+        args: &[&str],
+        cwd: &Path,
+        extra_bin_dir: Option<&Path>,
+    ) -> Result<(), String> {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .current_dir(cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if let Some(dir) = extra_bin_dir {
+            let current_path = std::env::var("PATH").unwrap_or_default();
+            cmd.env("PATH", format!("{}:{}", dir.display(), current_path));
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to execute {}: {}", bin.display(), e))?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        std::thread::scope(|scope| {
+            let t_out = scope.spawn(|| {
+                if let Some(out) = stdout {
+                    for line in BufReader::new(out).lines().flatten() {
+                        if !line.trim().is_empty() {
+                            Self::emit_log(app_handle, step, line, false, false);
+                        }
+                    }
+                }
+            });
+            let t_err = scope.spawn(|| {
+                if let Some(err) = stderr {
+                    for line in BufReader::new(err).lines().flatten() {
+                        if !line.trim().is_empty() {
+                            Self::emit_log(app_handle, step, line, false, false);
+                        }
+                    }
+                }
+            });
+            let _ = t_out.join();
+            let _ = t_err.join();
+        });
+
+        let status = child
+            .wait()
+            .map_err(|e| format!("Failed waiting for {}: {}", bin.display(), e))?;
+
+        if !status.success() {
+            return Err(format!(
+                "Command '{}' exited with status {}",
+                bin.file_name().unwrap_or_default().to_string_lossy(),
+                status
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn create_react_app_sync(
+        app_handle: AppHandle,
+        params: CreateAppParams,
+        target_dir_root: PathBuf,
+        app_name: String,
+        safe_name: String,
+        project_dir: PathBuf,
+    ) -> Result<Site, String> {
+        Self::emit_log(
+            &app_handle,
+            "initialize",
+            format!("Preparing to scaffold standalone React + TypeScript app '{}' with Vite...", app_name),
+            false,
+            false,
+        );
+
+        let (npm_bin, npx_bin, extra_bin_dir) = match Self::resolve_node_bins() {
+            Ok(bins) => bins,
+            Err(err) => {
+                Self::emit_log(&app_handle, "initialize", err.clone(), true, false);
+                return Err(err);
+            }
+        };
+
+        Self::emit_log(
+            &app_handle,
+            "scaffold",
+            format!("Executing: {} --yes create-vite@latest {} --template react-ts --no-immediate --no-interactive", npx_bin.display(), safe_name),
+            false,
+            false,
+        );
+
+        if let Err(err) = Self::run_streaming_command(
+            &app_handle,
+            "scaffold",
+            &npx_bin,
+            &["--yes", "create-vite@latest", &safe_name, "--template", "react-ts", "--no-immediate", "--no-interactive"],
+            &target_dir_root,
+            extra_bin_dir.as_deref(),
+        ) {
+            Self::emit_log(&app_handle, "scaffold", err.clone(), true, false);
+            return Err(err);
+        }
+
+        if !project_dir.is_dir() {
+            let err = format!("Expected project directory was not created at {}", project_dir.display());
+            Self::emit_log(&app_handle, "scaffold", err.clone(), true, false);
+            return Err(err);
+        }
+
+        Self::emit_log(&app_handle, "dependencies", "Installing dependencies with npm install...".to_string(), false, false);
+        if let Err(err) = Self::run_streaming_command(
+            &app_handle,
+            "dependencies",
+            &npm_bin,
+            &["install"],
+            &project_dir,
+            extra_bin_dir.as_deref(),
+        ) {
+            Self::emit_log(&app_handle, "dependencies", err.clone(), true, false);
+            return Err(err);
+        }
+
+        Self::emit_log(&app_handle, "build", "Building production bundle (dist/) with npm run build...".to_string(), false, false);
+        if let Err(err) = Self::run_streaming_command(
+            &app_handle,
+            "build",
+            &npm_bin,
+            &["run", "build"],
+            &project_dir,
+            extra_bin_dir.as_deref(),
+        ) {
+            Self::emit_log(&app_handle, "build", err.clone(), true, false);
+            return Err(err);
+        }
+
+        let domain = format!("{}.test", safe_name);
+        Self::emit_log(
+            &app_handle,
+            "ssl",
+            format!("Generating SSL certificate for {} and *.{}", domain, domain),
+            false,
+            false,
+        );
+        let ssl = SslManager::new();
+        let _ = ssl.generate_site_certificate(&domain);
+
+        let new_site = Site {
+            id: format!("site_{}", safe_name),
+            name: app_name,
+            domain: domain.clone(),
+            path: project_dir.to_string_lossy().to_string(),
+            php_version: params.php_version.unwrap_or_else(|| "default".to_string()),
+            secured: true,
+            favorite: false,
+            framework: FrameworkType::React,
+            is_laravel: false,
+            exists_on_disk: true,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        Self::emit_log(
+            &app_handle,
+            "complete",
+            format!("React app ready at https://{} (run 'npm run dev' in {} for Vite HMR)", domain, project_dir.display()),
+            false,
+            true,
+        );
+
+        Ok(new_site)
+    }
+
     fn create_app_sync(
         app_handle: AppHandle,
         params: CreateAppParams,
@@ -75,11 +307,25 @@ impl ScaffoldingEngine {
             return Err("Application name cannot be empty".to_string());
         }
 
-        let safe_name = app_name.to_lowercase().replace(' ', "-");
+        let safe_name = Self::sanitize_app_name(&app_name);
+        if safe_name.is_empty() {
+            return Err("Application name must contain at least one letter or number".to_string());
+        }
         let project_dir = target_dir_root.join(&safe_name);
 
         if project_dir.exists() {
             return Err(format!("Directory already exists at {}", project_dir.display()));
+        }
+
+        if params.starter_kit == "react-app" {
+            return Self::create_react_app_sync(
+                app_handle,
+                params,
+                target_dir_root,
+                app_name,
+                safe_name,
+                project_dir,
+            );
         }
 
         // Emit initial step

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use crate::models::{ServiceHealth, Site};
+use crate::models::{FrameworkType, ServiceHealth, Site};
 use crate::mysql_manager::MysqlManager;
 use crate::ssl::SslManager;
 use crate::dns::DnsResolverManager;
@@ -152,12 +152,38 @@ impl ServiceManager {
             return Ok((conf_file, false));
         }
 
-        // Auto-detect root directory: prefer public/ if exists
-        let root_dir = if site_path.join("public").exists() {
+        let is_spa_framework = !site.is_laravel
+            && matches!(
+                site.framework,
+                FrameworkType::React | FrameworkType::Vue | FrameworkType::Svelte | FrameworkType::Static
+            );
+
+        // Auto-detect root directory:
+        // - Laravel / PHP: prefer public/ if it exists
+        // - Standalone SPA/Static: prefer dist/index.html, build/index.html, public/index.html before root
+        let root_dir = if site.is_laravel {
+            if site_path.join("public").is_dir() {
+                site_path.join("public")
+            } else {
+                site_path.to_path_buf()
+            }
+        } else if is_spa_framework {
+            if site_path.join("dist").join("index.html").exists() {
+                site_path.join("dist")
+            } else if site_path.join("build").join("index.html").exists() {
+                site_path.join("build")
+            } else if site_path.join("public").join("index.html").exists() {
+                site_path.join("public")
+            } else {
+                site_path.to_path_buf()
+            }
+        } else if site_path.join("public").is_dir() {
             site_path.join("public")
         } else {
             site_path.to_path_buf()
         };
+
+        let use_spa_fallback = is_spa_framework && !root_dir.join("index.php").exists();
 
         let root_str = root_dir.to_string_lossy();
         let cert_path = self.ssl.site_cert_path(domain);
@@ -178,11 +204,81 @@ impl ServiceManager {
         let legacy_socket = format!("/tmp/localdev-php{}.sock", php_version);
 
         #[cfg(unix)]
-        if !Path::new(&fpm_socket).exists() && Path::new(&legacy_socket).exists() {
+        if !use_spa_fallback && !Path::new(&fpm_socket).exists() && Path::new(&legacy_socket).exists() {
             let _ = std::os::unix::fs::symlink(&legacy_socket, &fpm_socket);
         }
 
-        let conf_content = if site.secured && cert_path.exists() && key_path.exists() {
+        let conf_content = if use_spa_fallback {
+            if site.secured && cert_path.exists() && key_path.exists() {
+                format!(
+                    r#"# Spark virtual host configuration for {domain} (SPA HTTPS Forced)
+server {{
+    listen 80;
+    server_name {domain} *.{domain};
+    return 301 https://$host$request_uri;
+}}
+
+server {{
+    listen 443 ssl;
+    http2 on;
+    server_name {domain} *.{domain};
+    root "{root_str}";
+
+    ssl_certificate "{cert_path_str}";
+    ssl_certificate_key "{key_path_str}";
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+    ssl_session_cache shared:SparkSSL:10m;
+    ssl_session_timeout 10m;
+
+    index index.html index.htm;
+    charset utf-8;
+
+    location / {{
+        try_files $uri $uri/ /index.html;
+    }}
+
+    location = /favicon.ico {{ access_log off; log_not_found off; }}
+    location = /robots.txt  {{ access_log off; log_not_found off; }}
+
+    location ~ /\.(?!well-known).* {{
+        deny all;
+    }}
+}}
+"#,
+                    domain = domain,
+                    root_str = root_str,
+                    cert_path_str = cert_path.display(),
+                    key_path_str = key_path.display()
+                )
+            } else {
+                format!(
+                    r#"# Spark virtual host configuration for {domain} (SPA HTTP)
+server {{
+    listen 80;
+    server_name {domain} *.{domain};
+    root "{root_str}";
+
+    index index.html index.htm;
+    charset utf-8;
+
+    location / {{
+        try_files $uri $uri/ /index.html;
+    }}
+
+    location = /favicon.ico {{ access_log off; log_not_found off; }}
+    location = /robots.txt  {{ access_log off; log_not_found off; }}
+
+    location ~ /\.(?!well-known).* {{
+        deny all;
+    }}
+}}
+"#,
+                    domain = domain,
+                    root_str = root_str
+                )
+            }
+        } else if site.secured && cert_path.exists() && key_path.exists() {
             format!(
                 r#"# Spark virtual host configuration for {domain} (HTTPS Forced)
 server {{
