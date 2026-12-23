@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { confirm as tauriConfirm } from '@tauri-apps/plugin-dialog';
+import { confirm as tauriConfirm, message as tauriMessage } from '@tauri-apps/plugin-dialog';
+import { invoke } from '@tauri-apps/api/core';
 import {
   Compass,
   Lock,
@@ -9,10 +10,14 @@ import {
   Terminal,
   Trash2,
   Folder,
+  FolderX,
   FolderInput,
   Box,
   MoreVertical,
   Unlink,
+  Link as LinkIcon,
+  AlertTriangle,
+  Loader2,
   FileCode,
   Check,
   X,
@@ -32,6 +37,7 @@ interface SiteRowProps {
   onUnlink: (id: string) => void;
   onDelete: (id: string) => void;
   onMove?: (id: string, newDestination: string) => Promise<void>;
+  onRelink?: (id: string, newPath: string) => Promise<void>;
 }
 
 const FRAMEWORK_BADGES: Record<string, { label: string; color: string; bg: string }> = {
@@ -56,10 +62,12 @@ export const SiteRow: React.FC<SiteRowProps> = ({
   onUnlink,
   onDelete,
   onMove,
+  onRelink,
 }) => {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [isPhpModalOpen, setIsPhpModalOpen] = useState(false);
   const [isMoveModalOpen, setIsMoveModalOpen] = useState(false);
+  const [isRelinking, setIsRelinking] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -98,6 +106,32 @@ export const SiteRow: React.FC<SiteRowProps> = ({
   const showSecondaryFramework = isLaravelSite && site.framework !== 'laravel';
   const protocol = site.secured ? 'https' : 'http';
   const siteUrl = `${protocol}://${site.domain}`;
+  const isMissing = site.exists_on_disk === false;
+
+  const handleRelinkClick = async () => {
+    if (isRelinking || !onRelink) return;
+    setIsRelinking(true);
+    try {
+      const selected = await invoke<string | null>('pick_folder', {
+        title: `Link Folder for ${site.domain}`,
+      });
+      if (selected && typeof selected === 'string') {
+        await onRelink(site.id, selected);
+      }
+    } catch (err: any) {
+      const errMsg = err?.message || err?.toString() || 'Failed to link folder';
+      try {
+        await tauriMessage(errMsg, {
+          title: 'Unable to Link Folder',
+          kind: 'error',
+        });
+      } catch {
+        window.alert(errMsg);
+      }
+    } finally {
+      setIsRelinking(false);
+    }
+  };
 
   const handleUnlinkClick = async () => {
     setIsMenuOpen(false);
@@ -162,7 +196,9 @@ export const SiteRow: React.FC<SiteRowProps> = ({
               ? `Framework: Laravel + ${frameworkInfo.label}`
               : `Framework: ${primaryBadge.label}`
           }
-          className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${primaryBadge.bg}`}
+          className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${primaryBadge.bg} ${
+            isMissing ? 'opacity-50' : ''
+          }`}
         >
           <Box className={`w-4 h-4 ${primaryBadge.color}`} />
         </div>
@@ -171,15 +207,24 @@ export const SiteRow: React.FC<SiteRowProps> = ({
         <div className="min-w-0 flex-1">
           <div className="flex items-center space-x-2">
             <span
-              onClick={() => onOpenBrowser(siteUrl)}
-              className="text-sm font-medium text-white/95 hover:text-blue-400 transition cursor-pointer truncate tracking-tight font-sans"
+              onClick={() => {
+                if (!isMissing) onOpenBrowser(siteUrl);
+              }}
+              title={isMissing ? 'Folder not found on disk' : `Open ${siteUrl}`}
+              className={`text-sm font-medium transition truncate tracking-tight font-sans ${
+                isMissing
+                  ? 'text-white/55 cursor-default'
+                  : 'text-white/95 hover:text-blue-400 cursor-pointer'
+              }`}
             >
               {site.domain}
             </span>
 
             {/* Primary Framework Pill (Laravel first when applicable) */}
             <span
-              className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${primaryBadge.bg} ${primaryBadge.color}`}
+              className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${primaryBadge.bg} ${primaryBadge.color} ${
+                isMissing ? 'opacity-60' : ''
+              }`}
             >
               {primaryBadge.label}
             </span>
@@ -187,7 +232,9 @@ export const SiteRow: React.FC<SiteRowProps> = ({
             {/* Secondary Frontend Stack Pill (React, Vue, Svelte, Livewire) */}
             {showSecondaryFramework && (
               <span
-                className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${frameworkInfo.bg} ${frameworkInfo.color}`}
+                className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${frameworkInfo.bg} ${frameworkInfo.color} ${
+                  isMissing ? 'opacity-60' : ''
+                }`}
               >
                 {frameworkInfo.label}
               </span>
@@ -199,15 +246,50 @@ export const SiteRow: React.FC<SiteRowProps> = ({
                 site.secured
                   ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400'
                   : 'bg-white/[0.04] border-white/[0.06] text-white/40'
-              }`}
+              } ${isMissing ? 'opacity-60' : ''}`}
             >
               {site.secured ? 'SSL' : 'HTTP'}
             </span>
+
+            {isMissing && (
+              <>
+                <span
+                  title={`Folder not found at ${site.path}`}
+                  className="inline-flex items-center space-x-1 text-[10px] font-medium px-1.5 py-0.5 rounded border bg-amber-500/15 border-amber-500/30 text-amber-400 shrink-0"
+                >
+                  <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                  <span>Not Found</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRelinkClick}
+                  disabled={isRelinking}
+                  title="Select the folder location to link this site again"
+                  className="inline-flex items-center space-x-1 text-[10px] font-medium px-1.5 py-0.5 rounded border bg-blue-500/15 hover:bg-blue-500/25 border-blue-500/30 text-blue-300 hover:text-blue-200 transition active:scale-95 disabled:opacity-60 shrink-0"
+                >
+                  {isRelinking ? (
+                    <Loader2 className="w-2.5 h-2.5 shrink-0 animate-spin" />
+                  ) : (
+                    <LinkIcon className="w-2.5 h-2.5 shrink-0" />
+                  )}
+                  <span>{isRelinking ? 'Linking...' : 'Link'}</span>
+                </button>
+              </>
+            )}
           </div>
 
           <div className="flex items-center space-x-1.5 mt-0.5 text-xs text-white/40 truncate">
-            <Folder className="w-3 h-3 shrink-0 text-white/30" />
-            <span className="truncate font-mono text-[11px] hover:text-white/70 transition" title={site.path}>
+            {isMissing ? (
+              <FolderX className="w-3 h-3 shrink-0 text-amber-400/70" />
+            ) : (
+              <Folder className="w-3 h-3 shrink-0 text-white/30" />
+            )}
+            <span
+              className={`truncate font-mono text-[11px] transition ${
+                isMissing ? 'text-white/35' : 'hover:text-white/70'
+              }`}
+              title={site.path}
+            >
               {site.path}
             </span>
           </div>
@@ -232,8 +314,13 @@ export const SiteRow: React.FC<SiteRowProps> = ({
         {/* Open in Browser */}
         <button
           onClick={() => onOpenBrowser(siteUrl)}
-          title={`Open ${siteUrl} in Browser`}
-          className="p-1.5 rounded-md hover:bg-white/[0.08] text-white/70 hover:text-white transition active:scale-95"
+          disabled={isMissing}
+          title={isMissing ? 'Folder not found on disk' : `Open ${siteUrl} in Browser`}
+          className={`p-1.5 rounded-md transition ${
+            isMissing
+              ? 'text-white/25 cursor-not-allowed'
+              : 'hover:bg-white/[0.08] text-white/70 hover:text-white active:scale-95'
+          }`}
         >
           <Compass className="w-4 h-4" />
         </button>
@@ -241,8 +328,13 @@ export const SiteRow: React.FC<SiteRowProps> = ({
         {/* Open in IDE */}
         <button
           onClick={() => onOpenIde(site.path)}
-          title={`Open in ${defaultIde.toUpperCase()}`}
-          className="p-1.5 rounded-md hover:bg-white/[0.08] text-white/70 hover:text-white transition active:scale-95"
+          disabled={isMissing}
+          title={isMissing ? 'Folder not found on disk' : `Open in ${defaultIde.toUpperCase()}`}
+          className={`p-1.5 rounded-md transition ${
+            isMissing
+              ? 'text-white/25 cursor-not-allowed'
+              : 'hover:bg-white/[0.08] text-white/70 hover:text-white active:scale-95'
+          }`}
         >
           <Code className="w-4 h-4" />
         </button>
@@ -274,12 +366,30 @@ export const SiteRow: React.FC<SiteRowProps> = ({
 
           {isMenuOpen && (
             <div className="absolute right-0 top-full mt-1 w-52 py-1.5 rounded-xl bg-[#22222a] border border-white/[0.12] shadow-2xl z-30 text-xs backdrop-blur-md">
+              {isMissing && (
+                <button
+                  onClick={() => {
+                    setIsMenuOpen(false);
+                    void handleRelinkClick();
+                  }}
+                  className="w-full text-left px-3 py-2 hover:bg-blue-500/10 transition flex items-center space-x-2.5 text-blue-300 hover:text-blue-200"
+                >
+                  <LinkIcon className="w-3.5 h-3.5 shrink-0" />
+                  <span>Link Folder</span>
+                </button>
+              )}
+
               <button
                 onClick={() => {
                   setIsMenuOpen(false);
                   onOpenTerminal(site.path);
                 }}
-                className="w-full text-left px-3 py-2 hover:bg-white/[0.08] transition flex items-center space-x-2.5 text-white/80 hover:text-white"
+                disabled={isMissing}
+                className={`w-full text-left px-3 py-2 transition flex items-center space-x-2.5 ${
+                  isMissing
+                    ? 'text-white/40 opacity-40 cursor-not-allowed'
+                    : 'hover:bg-white/[0.08] text-white/80 hover:text-white'
+                }`}
               >
                 <Terminal className="w-3.5 h-3.5 text-blue-400 shrink-0" />
                 <span>Open in Terminal</span>
@@ -301,7 +411,12 @@ export const SiteRow: React.FC<SiteRowProps> = ({
                   setIsMenuOpen(false);
                   setIsMoveModalOpen(true);
                 }}
-                className="w-full text-left px-3 py-2 hover:bg-white/[0.08] transition flex items-center space-x-2.5 text-white/80 hover:text-white"
+                disabled={isMissing}
+                className={`w-full text-left px-3 py-2 transition flex items-center space-x-2.5 ${
+                  isMissing
+                    ? 'text-white/40 opacity-40 cursor-not-allowed'
+                    : 'hover:bg-white/[0.08] text-white/80 hover:text-white'
+                }`}
               >
                 <FolderInput className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 <span>Move Site</span>

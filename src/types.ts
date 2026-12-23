@@ -16,7 +16,13 @@ export interface Site {
   favorite: boolean;
   framework: FrameworkType;
   is_laravel?: boolean;
+  exists_on_disk?: boolean;
   created_at: string;
+}
+
+export interface SitesStatusUpdate {
+  sites: Site[];
+  changed: boolean;
 }
 
 export interface AppSettings {

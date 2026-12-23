@@ -246,6 +246,7 @@ echo "<h1>Welcome to " . htmlspecialchars($appName) . "</h1><p>Served natively b
             favorite: false,
             framework,
             is_laravel: true,
+            exists_on_disk: true,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
 

@@ -14,6 +14,7 @@ import {
   ScaffoldLogEvent,
   ServiceHealth,
   Site,
+  SitesStatusUpdate,
   StarterKit,
 } from './types';
 import { Header } from './components/Header';
@@ -100,6 +101,7 @@ export function App() {
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const settingsRef = useRef<AppSettings>(defaultSettings);
+  const isCheckingSitesRef = useRef(false);
 
   // Scaffolding modal state
   const [scaffoldModal, setScaffoldModal] = useState<{
@@ -198,6 +200,61 @@ export function App() {
       unlistenDepProgress.then((fn) => fn());
       unlistenTray.then((fn) => fn());
       window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
+
+  // Poll site folder availability every 5 seconds (and on window focus/visibility)
+  useEffect(() => {
+    const checkSitesPresence = async () => {
+      if (document.hidden || isCheckingSitesRef.current) return;
+      isCheckingSitesRef.current = true;
+      try {
+        const res = await invoke<SitesStatusUpdate>('check_sites_status');
+        setSites((prev) => {
+          if (
+            !res.changed &&
+            prev.length === res.sites.length &&
+            prev.every((s, i) => {
+              const next = res.sites[i];
+              return (
+                next &&
+                s.id === next.id &&
+                s.path === next.path &&
+                s.exists_on_disk === next.exists_on_disk &&
+                s.framework === next.framework &&
+                s.is_laravel === next.is_laravel &&
+                s.secured === next.secured
+              );
+            })
+          ) {
+            return prev;
+          }
+          return res.sites;
+        });
+      } catch {
+        // Ignore transient polling failures
+      } finally {
+        isCheckingSitesRef.current = false;
+      }
+    };
+
+    const intervalId = setInterval(checkSitesPresence, 5000);
+    const handleFocus = () => {
+      void checkSitesPresence();
+    };
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        void checkSitesPresence();
+      }
+    };
+
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      clearInterval(intervalId);
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, []);
 
@@ -443,6 +500,7 @@ export function App() {
           favorite: true,
           framework: 'laravel',
           is_laravel: true,
+          exists_on_disk: true,
           created_at: new Date().toISOString(),
         },
         {
@@ -455,6 +513,7 @@ export function App() {
           favorite: false,
           framework: 'react',
           is_laravel: true,
+          exists_on_disk: true,
           created_at: new Date().toISOString(),
         },
       ]);
@@ -537,6 +596,11 @@ export function App() {
     setSites((prev) => [linked, ...prev.filter((s) => s.path !== linked.path)]);
     setIsCreateOpen(false);
     scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'instant' });
+  };
+
+  const handleRelinkSite = async (id: string, newPath: string): Promise<void> => {
+    const updated = await invoke<Site>('relink_site', { id, newPath });
+    setSites((prev) => prev.map((s) => (s.id === id ? updated : s)));
   };
 
   const handleCloneRepo = async (_repoUrl: string, targetName: string) => {
@@ -791,6 +855,7 @@ export function App() {
             onUnlink={handleUnlinkSite}
             onDelete={handleDeleteSite}
             onMove={handleMoveSite}
+            onRelink={handleRelinkSite}
             onOpenCreate={() => setIsCreateOpen(true)}
             onOpenLink={() => setIsLinkModalOpen(true)}
           />

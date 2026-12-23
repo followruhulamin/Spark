@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager, State};
@@ -33,6 +34,12 @@ pub struct FullAppState {
     pub package_managers: PackageManagersState,
 }
 
+#[derive(serde::Serialize)]
+pub struct SitesStatusUpdate {
+    pub sites: Vec<Site>,
+    pub changed: bool,
+}
+
 #[tauri::command]
 pub fn get_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
@@ -43,7 +50,27 @@ pub async fn get_app_state(app: AppHandle) -> Result<FullAppState, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
-        let sites = state.sites.lock().map_err(|e| e.to_string())?.clone();
+        let mut sites = state.sites.lock().map_err(|e| e.to_string())?.clone();
+
+        let mut presence_updates: HashMap<(String, String), bool> = HashMap::new();
+        let mut any_presence_changed = false;
+        for site in &mut sites {
+            let exists = Path::new(&site.path).is_dir();
+            presence_updates.insert((site.id.clone(), site.path.clone()), exists);
+            if site.exists_on_disk != exists {
+                site.exists_on_disk = exists;
+                any_presence_changed = true;
+            }
+        }
+        if any_presence_changed {
+            if let Ok(mut guard) = state.sites.lock() {
+                for s in guard.iter_mut() {
+                    if let Some(&exists) = presence_updates.get(&(s.id.clone(), s.path.clone())) {
+                        s.exists_on_disk = exists;
+                    }
+                }
+            }
+        }
 
         let (php_versions, node_versions, mysql_status, package_managers) = std::thread::scope(|s| {
             let t_php = s.spawn(PhpManager::get_available_versions);
@@ -167,7 +194,7 @@ pub async fn link_site(path: String, custom_domain: Option<String>, app: AppHand
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let p = PathBuf::from(&path);
-        if !p.exists() {
+        if !p.is_dir() {
             return Err("Directory does not exist".to_string());
         }
 
@@ -203,6 +230,7 @@ pub async fn link_site(path: String, custom_domain: Option<String>, app: AppHand
             favorite: false,
             framework,
             is_laravel,
+            exists_on_disk: true,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
 
@@ -383,6 +411,7 @@ pub async fn move_site(id: String, new_destination: String, app: AppHandle) -> R
 
         let mut site_updated = site.clone();
         site_updated.path = target_path.to_string_lossy().to_string();
+        site_updated.exists_on_disk = target_path.is_dir();
 
         {
             let settings = state.settings.lock().map_err(|e| e.to_string())?;
@@ -809,10 +838,152 @@ pub async fn stop_all_services(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn pick_folder() -> Result<Option<String>, String> {
-    let result = tokio::task::spawn_blocking(|| {
+pub async fn relink_site(id: String, new_path: String, app: AppHandle) -> Result<Site, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let p = PathBuf::from(&new_path);
+        if !p.is_dir() {
+            return Err("Selected directory does not exist".to_string());
+        }
+
+        let framework = ConfigStore::detect_framework(&p);
+        let is_laravel = ConfigStore::is_laravel_project(&p);
+
+        let (updated_site, active_php) = {
+            let settings = state.settings.lock().map_err(|e| e.to_string())?;
+            let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+
+            if let Some(other) = sites.iter().find(|s| s.id != id && s.path == new_path) {
+                return Err(format!(
+                    "This folder is already linked to '{}'",
+                    other.domain
+                ));
+            }
+
+            let site = sites
+                .iter_mut()
+                .find(|s| s.id == id)
+                .ok_or_else(|| "Site not found".to_string())?;
+
+            site.path = new_path;
+            site.framework = framework;
+            site.is_laravel = is_laravel;
+            site.exists_on_disk = true;
+            site.secured = state.ssl.is_site_secured(&site.domain);
+
+            let updated_site = site.clone();
+            let active_php = settings.active_php_version.clone();
+            state.config.save(&settings, &sites)?;
+            (updated_site, active_php)
+        };
+
+        state.services.ensure_nginx_spark_include();
+        let _ = state
+            .services
+            .generate_vhost_config(&updated_site, Some(&active_php));
+        state.services.reload_nginx();
+
+        Ok(updated_site)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn check_sites_status(app: AppHandle) -> Result<SitesStatusUpdate, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let sites_snapshot = {
+            let sites = state.sites.lock().map_err(|e| e.to_string())?;
+            sites.clone()
+        };
+
+        if sites_snapshot.is_empty() {
+            return Ok(SitesStatusUpdate {
+                sites: Vec::new(),
+                changed: false,
+            });
+        }
+
+        let mut probes: HashMap<(String, String), (bool, Option<(FrameworkType, bool, bool)>)> =
+            HashMap::with_capacity(sites_snapshot.len());
+
+        for site in &sites_snapshot {
+            let p = Path::new(&site.path);
+            let exists = p.is_dir();
+            let metadata = if exists {
+                Some((
+                    ConfigStore::detect_framework(p),
+                    ConfigStore::is_laravel_project(p),
+                    state.ssl.is_site_secured(&site.domain),
+                ))
+            } else {
+                None
+            };
+            probes.insert((site.id.clone(), site.path.clone()), (exists, metadata));
+        }
+
+        let mut changed = false;
+        let mut metadata_changed = false;
+        let mut became_available = false;
+
+        let updated_sites = {
+            let mut sites = state.sites.lock().map_err(|e| e.to_string())?;
+            for site in sites.iter_mut() {
+                if let Some((exists, metadata)) = probes.get(&(site.id.clone(), site.path.clone()))
+                {
+                    if !site.exists_on_disk && *exists {
+                        became_available = true;
+                    }
+                    if site.exists_on_disk != *exists {
+                        site.exists_on_disk = *exists;
+                        changed = true;
+                    }
+                    if let Some((framework, is_laravel, secured)) = metadata {
+                        if site.framework != *framework
+                            || site.is_laravel != *is_laravel
+                            || site.secured != *secured
+                        {
+                            site.framework = framework.clone();
+                            site.is_laravel = *is_laravel;
+                            site.secured = *secured;
+                            changed = true;
+                            metadata_changed = true;
+                        }
+                    }
+                }
+            }
+            sites.clone()
+        };
+
+        if metadata_changed || became_available {
+            let settings_snapshot = state.settings.lock().map_err(|e| e.to_string())?.clone();
+            if metadata_changed {
+                let _ = state.config.save(&settings_snapshot, &updated_sites);
+            }
+            if became_available {
+                let _ = state
+                    .services
+                    .sync_vhosts(&updated_sites, Some(&settings_snapshot.active_php_version));
+            }
+        }
+
+        Ok(SitesStatusUpdate {
+            sites: updated_sites,
+            changed,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
+    let dialog_title =
+        title.unwrap_or_else(|| "Select PHP / Laravel Project Directory".to_string());
+    let result = tokio::task::spawn_blocking(move || {
         rfd::FileDialog::new()
-            .set_title("Select PHP / Laravel Project Directory")
+            .set_title(&dialog_title)
             .pick_folder()
             .map(|p| p.to_string_lossy().to_string())
     })

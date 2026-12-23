@@ -71,7 +71,9 @@ impl ConfigStore {
                 PathBuf::from(raw_path)
             };
 
-            let _ = fs::create_dir_all(&expanded);
+            if !expanded.starts_with("/Volumes/") {
+                let _ = fs::create_dir_all(&expanded);
+            }
 
             if let Ok(entries) = fs::read_dir(&expanded) {
                 for entry in entries.flatten() {
@@ -112,6 +114,7 @@ impl ConfigStore {
                                     favorite: false,
                                     framework,
                                     is_laravel,
+                                    exists_on_disk: true,
                                     created_at: Utc::now().to_rfc3339(),
                                 },
                             );
@@ -125,7 +128,9 @@ impl ConfigStore {
         for site in site_map.values_mut() {
             site.secured = ssl.is_site_secured(&site.domain);
             let site_path = Path::new(&site.path);
-            if site_path.exists() {
+            let exists = site_path.is_dir();
+            site.exists_on_disk = exists;
+            if exists {
                 site.is_laravel = Self::is_laravel_project(site_path);
                 site.framework = Self::detect_framework(site_path);
             }

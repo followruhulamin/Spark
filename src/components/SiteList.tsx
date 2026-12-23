@@ -16,6 +16,7 @@ interface SiteListProps {
   onUnlink: (id: string) => void;
   onDelete: (id: string) => void;
   onMove: (id: string, newDestination: string) => Promise<void>;
+  onRelink: (id: string, newPath: string) => Promise<void>;
   onOpenCreate: () => void;
   onOpenLink: () => void;
 }
@@ -33,6 +34,7 @@ export const SiteList: React.FC<SiteListProps> = ({
   onUnlink,
   onDelete,
   onMove,
+  onRelink,
   onOpenCreate,
   onOpenLink,
 }) => {
@@ -44,7 +46,8 @@ export const SiteList: React.FC<SiteListProps> = ({
       site.domain.toLowerCase().includes(q) ||
       site.path.toLowerCase().includes(q) ||
       site.framework.toLowerCase().includes(q) ||
-      (site.is_laravel && 'laravel'.includes(q))
+      (site.is_laravel && 'laravel'.includes(q)) ||
+      (site.exists_on_disk === false && ('not found'.includes(q) || 'missing'.includes(q)))
     );
   });
 
@@ -113,6 +116,7 @@ export const SiteList: React.FC<SiteListProps> = ({
                 onUnlink={onUnlink}
                 onDelete={onDelete}
                 onMove={onMove}
+                onRelink={onRelink}
               />
             ))}
           </div>
@@ -141,6 +145,7 @@ export const SiteList: React.FC<SiteListProps> = ({
                 onUnlink={onUnlink}
                 onDelete={onDelete}
                 onMove={onMove}
+                onRelink={onRelink}
               />
             ))}
           </div>

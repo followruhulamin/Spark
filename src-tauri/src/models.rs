@@ -30,6 +30,8 @@ pub struct Site {
     pub framework: FrameworkType,
     #[serde(default)]
     pub is_laravel: bool,
+    #[serde(default = "default_true")]
+    pub exists_on_disk: bool,
     pub created_at: String,
 }
 
