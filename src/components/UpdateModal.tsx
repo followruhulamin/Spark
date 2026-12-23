@@ -191,7 +191,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-xs text-red-300 space-y-2">
               <div>
                 <div className="font-semibold">Update Error</div>
-                <div className="text-[11px] opacity-90">{errorMessage}</div>
+                <div className="text-[11px] opacity-90 break-words">{errorMessage}</div>
               </div>
               <button
                 onClick={handleManualDownload}

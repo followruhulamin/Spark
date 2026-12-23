@@ -165,8 +165,16 @@ rm -f "$ZIP_NAME" "Spark_${CLEAN_VERSION}.zip" "$TAR_NAME" "Spark_${CLEAN_VERSIO
 ditto -c -k --sequesterRsrc --keepParent Spark.app "$ZIP_NAME"
 cp "$ZIP_NAME" "Spark_${CLEAN_VERSION}.zip"
 
-# Package .app.tar.gz required by Tauri v2 macOS in-app updater
-tar -czf "$TAR_NAME" Spark.app
+# Package .app.tar.gz required by Tauri v2 macOS in-app updater without macOS xattrs/AppleDouble (._*) files
+COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --exclude='._*' --exclude='.DS_Store' -czf "$TAR_NAME" Spark.app
+python3 -c "
+import os, sys, tarfile
+with tarfile.open('${TAR_NAME}', 'r:gz') as tf:
+    bad = [m.name for m in tf.getmembers() if os.path.basename(m.name).startswith('._') or os.path.basename(m.name) == '.DS_Store']
+    if bad:
+        print('Error: unexpected macOS metadata entries in tarball:', bad, file=sys.stderr)
+        sys.exit(1)
+"
 cp "$TAR_NAME" "Spark_${CLEAN_VERSION}.app.tar.gz"
 cd - > /dev/null
 
